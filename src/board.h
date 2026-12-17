@@ -4,7 +4,7 @@
  *
  * 依据《引脚分布文档.md》。引脚模式（推挽/上拉/模拟、SWJ 与 CAN 重映射）已由
  * CubeMX 生成的 Core/Src/gpio.c、can.c、stm32f1xx_hal_msp.c 完成，配置来源是
- * STM32F103C8.ioc。这里只提供业务代码可读的引脚宏和两个输入读取接口。
+ * STM32F103C8.ioc。这里只提供业务代码可读的引脚宏和光耦输入读取接口。
  *
  * 硬件极性（见文档 §3、§7.9）：
  *   - 门控 PA8~PA11：PNP 反相，低 = 门动作
@@ -46,10 +46,6 @@
 #define BOARD_FEEDBACK_PORT GPIOA
 #define BOARD_FEEDBACK_PINS (GPIO_PIN_4 | GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7)
 /* PA4=振门、PA5=抖门、PA6=副振、PA7=主振 */
-
-/* 6 位拨码原始值（1 = OFF，0 = ON）：
- * bit0 主/从、bit1 开/关、bit2 addr0、bit3 addr1、bit4 addr2、bit5 addr3 */
-uint8_t board_dip_get(void);
 
 /* 光耦输入（1 = 外部触点闭合）：bit0 = SN1(PC13)、bit1 = SN2(PC14) */
 uint8_t board_opto_get(void);

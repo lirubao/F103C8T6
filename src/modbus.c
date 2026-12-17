@@ -2,10 +2,10 @@
  * @file  modbus.c
  * @brief Modbus RTU 从站实现（USART2，RS-232 经 SP3232 到 J3）
  *
- * 寄存器表（最小集，后续按 HMI 工程扩展）：
- *   线圈 0x (FC01/05/0F)：0=蜂鸣器(PA1) 1=振门(PA9/PA8) 2=抖门(PA11/PA10)
- *   离散输入 1x (FC02)  ：0~5=拨码位 6=光耦SN1 7=光耦SN2
- *   输入/保持寄存器 (FC03/04)：0=拨码原始值 1=光耦位图 2=固件版本
+ * 寄存器表（无拨码，最小集）：
+ *   线圈 0x (FC01/05)     ：0=蜂鸣器(PA1) 1=振门(PA9/PA8) 2=抖门(PA11/PA10)
+ *   离散输入 1x (FC02)    ：0=光耦SN1 1=光耦SN2
+ *   输入/保持寄存器 (FC03/04)：0=光耦位图 1=固件版本
  *
  * 收帧方式：逐字节中断收 + 总线空闲（≥2 ms 无新字节）判为一帧结束。
  */
@@ -20,8 +20,8 @@
 #define MB_GAP_MS       2    /* 帧间静默阈值：115200 下 3.5 字符约 0.3 ms，取 2 ms 留余量 */
 
 #define MB_COIL_NUM     3
-#define MB_DI_NUM       8
-#define MB_REG_NUM      3
+#define MB_DI_NUM       2
+#define MB_REG_NUM      2
 #define MB_FW_VERSION   0x0100
 
 static uint8_t  s_rx_buf[MB_BUF_SIZE];
@@ -52,12 +52,7 @@ static void coil_apply(uint16_t addr, uint8_t on)
 
 static uint8_t di_read(uint16_t addr)
 {
-    uint8_t dip = board_dip_get();
-    uint8_t opt = board_opto_get();
-
-    if (addr < 6) return (dip >> addr) & 0x01;
-    if (addr < 8) return (opt >> (addr - 6)) & 0x01;
-    return 0;
+    return (board_opto_get() >> addr) & 0x01;
 }
 
 static uint8_t coil_read(uint16_t addr)
@@ -67,9 +62,8 @@ static uint8_t coil_read(uint16_t addr)
 
 static void regs_refresh(void)
 {
-    s_regs[0] = board_dip_get();
-    s_regs[1] = board_opto_get();
-    s_regs[2] = MB_FW_VERSION;
+    s_regs[0] = board_opto_get();
+    s_regs[1] = MB_FW_VERSION;
 }
 
 /* Modbus CRC16（多项式 0xA001，低位先行） */
