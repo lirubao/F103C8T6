@@ -2,10 +2,27 @@
  * @file  modbus.c
  * @brief Modbus RTU 从站实现（USART2，RS-232 经 SP3232 到 J3）
  *
- * 寄存器表（无拨码，最小集）：
- *   线圈 0x (FC01/05)     ：0=蜂鸣器(PA1) 1=振门(PA9/PA8) 2=抖门(PA11/PA10)
- *   离散输入 1x (FC02)    ：0=光耦SN1 1=光耦SN2
- *   输入/保持寄存器 (FC03/04)：0=光耦位图 1=固件版本
+ * ── 寄存器表（威纶通 HMI 交互用）──────────────────────────────────────────
+ * 线圈 0x（FC01/05，HMI 用位按钮/开关）
+ *   0 蜂鸣器(PA1)      电平型，1=响
+ *   1 振门             电平型，1=动作
+ *   2 抖门             电平型，1=动作
+ *   3 启动 / 4 停止 / 5 复位 / 6 计数清零 / 7 参数保存 / 8 恢复默认
+ *                      命令型：写 1 执行后自动归零，读恒为 0
+ *
+ * 离散输入 1x（FC02，只读）
+ *   0 光耦SN1  1 光耦SN2  2 运行中  3 就绪  4 报警  5 参数未保存  6~7 预留
+ *
+ * 保持/输入寄存器 4x（FC03/04/06/16）
+ *   0 目标重量(0.1g)   1 上容差   2 下容差   3 主振占空比(‰)
+ *   4 副振占空比(‰)    5 步进速度(脉冲/s)   6 点动步数        ← 以上可写
+ *   7~9 预留            10 状态字  11 当前重量  12 计数
+ *   13 报警码           14 固件版本  15 预留                  ← 只读
+ *
+ * 状态字位（寄存器 10）：bit0 运行 bit1 就绪 bit2 报警 bit3 称重到位
+ *                         bit4 参数未保存 bit5 振动输出 bit6 步进运行
+ *
+ * 报警码（寄存器 13）：0=无 1=称重超时 2=ADC故障 3=参数保存失败 4=步进堵转(预留)
  *
  * 收帧方式：逐字节中断收 + 总线空闲（≥2 ms 无新字节）判为一帧结束。
  */
@@ -14,23 +31,43 @@
 #include "usart.h"
 #include "board.h"
 #include "buzzer.h"
+#include "crc16.h"
+#include "params.h"
 #include "modbus.h"
 
 #define MB_BUF_SIZE     64   /* 帧缓冲，满足常规 HMI 读写 */
 #define MB_GAP_MS       2    /* 帧间静默阈值：115200 下 3.5 字符约 0.3 ms，取 2 ms 留余量 */
 
-#define MB_COIL_NUM     3
-#define MB_DI_NUM       2
-#define MB_REG_NUM      2
+#define MB_COIL_NUM     9
+#define MB_COIL_CMD     3    /* 3 号及之后为命令型线圈（执行后自动归零）*/
+#define MB_DI_NUM       8
+#define MB_REG_NUM      16
+#define MB_REG_WR_NUM   7    /* 4x 中可写的地址范围 0~6 */
 #define MB_FW_VERSION   0x0100
+
+/* 状态字位定义 */
+#define ST_RUN      (1u << 0)
+#define ST_READY    (1u << 1)
+#define ST_ALARM    (1u << 2)
+#define ST_WEIGH_OK (1u << 3) /* 待称重驱动接入 */
+#define ST_DIRTY    (1u << 4)
+#define ST_PWM      (1u << 5) /* 待 PWM 驱动接入 */
+#define ST_STEP     (1u << 6) /* 待步进驱动接入 */
+
+/* 报警码 */
+#define ALARM_NONE      0
+#define ALARM_SAVE_FAIL 3
 
 static uint8_t  s_rx_buf[MB_BUF_SIZE];
 static volatile uint16_t s_rx_len;
 static volatile uint32_t s_last_rx_tick;
 static uint8_t  s_rx_byte;
 
-static uint8_t  s_coils[MB_COIL_NUM];
-static uint16_t s_regs[MB_REG_NUM];
+static uint8_t  s_coils[MB_COIL_NUM]; /* 仅 0~2 有意义，命令型线圈读恒 0 */
+static uint8_t  s_run;                /* 运行中 */
+static uint16_t s_count;              /* 计数 */
+static uint16_t s_alarm = ALARM_NONE; /* 报警码 */
+static uint16_t s_weight;             /* 当前重量，待 CS5551 驱动接入 */
 
 /* ── 门控：TC118S 反相驱动，INA 低 + INB 高 = 动作，双高 = 刹车/关闭 ── */
 static void door_write(uint16_t ina_pin, uint16_t inb_pin, uint8_t on)
@@ -39,8 +76,41 @@ static void door_write(uint16_t ina_pin, uint16_t inb_pin, uint8_t on)
     HAL_GPIO_WritePin(BOARD_GATE_PORT, inb_pin, GPIO_PIN_SET);
 }
 
-static void coil_apply(uint16_t addr, uint8_t on)
+static uint16_t status_word(void)
 {
+    uint16_t st = 0;
+
+    if (s_run)                                  st |= ST_RUN;
+    if (s_alarm == ALARM_NONE && !s_run)        st |= ST_READY;
+    if (s_alarm != ALARM_NONE)                  st |= ST_ALARM;
+    if (g_params_dirty)                         st |= ST_DIRTY;
+    return st;
+}
+
+/* 命令型线圈：启动/停止/复位/清零/保存/恢复默认 */
+static void coil_command(uint16_t addr)
+{
+    switch (addr)
+    {
+    case 3: s_run = (s_alarm == ALARM_NONE) ? 1 : 0; break; /* 有报警时拒绝启动 */
+    case 4: s_run = 0; break;
+    case 5: s_run = 0; s_alarm = ALARM_NONE; break;
+    case 6: s_count = 0; break;
+    case 7: if (params_save() != 0) s_alarm = ALARM_SAVE_FAIL; break;
+    case 8: params_restore_default(); break;
+    default: break;
+    }
+}
+
+static void coil_write(uint16_t addr, uint8_t on)
+{
+    if (addr >= MB_COIL_CMD)
+    {
+        if (on) coil_command(addr); /* 命令型只在写 1 时动作 */
+        return;
+    }
+
+    s_coils[addr] = on;
     switch (addr)
     {
     case 0: buzzer_set(on); break;
@@ -50,40 +120,59 @@ static void coil_apply(uint16_t addr, uint8_t on)
     }
 }
 
-static uint8_t di_read(uint16_t addr)
-{
-    return (board_opto_get() >> addr) & 0x01;
-}
-
 static uint8_t coil_read(uint16_t addr)
 {
-    return (addr < MB_COIL_NUM) ? s_coils[addr] : 0;
+    return (addr < MB_COIL_CMD) ? s_coils[addr] : 0;
 }
 
-static void regs_refresh(void)
+static uint8_t di_read(uint16_t addr)
 {
-    s_regs[0] = board_opto_get();
-    s_regs[1] = MB_FW_VERSION;
-}
+    uint16_t st = status_word();
 
-/* Modbus CRC16（多项式 0xA001，低位先行） */
-static uint16_t crc16(const uint8_t *data, uint16_t len)
-{
-    uint16_t crc = 0xFFFF;
-    for (uint16_t i = 0; i < len; i++)
+    switch (addr)
     {
-        crc ^= data[i];
-        for (uint8_t b = 0; b < 8; b++)
-        {
-            crc = (crc & 0x01) ? (uint16_t)((crc >> 1) ^ 0xA001) : (uint16_t)(crc >> 1);
-        }
+    case 0: return (board_opto_get() & 0x01) ? 1 : 0; /* SN1 */
+    case 1: return (board_opto_get() & 0x02) ? 1 : 0; /* SN2 */
+    case 2: return (st & ST_RUN) ? 1 : 0;
+    case 3: return (st & ST_READY) ? 1 : 0;
+    case 4: return (st & ST_ALARM) ? 1 : 0;
+    case 5: return (st & ST_DIRTY) ? 1 : 0;
+    default: return 0;
     }
-    return crc;
+}
+
+/* params_t 全为 uint16 且无填充，可按寄存器顺序直接寻址 */
+#define PARAM_REG(n) (((uint16_t *)&g_params)[(n)])
+
+static uint16_t reg_read(uint16_t addr)
+{
+    if (addr < MB_REG_WR_NUM) return PARAM_REG(addr);
+
+    switch (addr)
+    {
+    case 10: return status_word();
+    case 11: return s_weight;
+    case 12: return s_count;
+    case 13: return s_alarm;
+    case 14: return MB_FW_VERSION;
+    default: return 0; /* 预留区 */
+    }
+}
+
+/* 返回 0 = 写入成功；1 = 地址只读 */
+static uint8_t reg_write(uint16_t addr, uint16_t value)
+{
+    if (addr >= MB_REG_WR_NUM) return 1;
+
+    PARAM_REG(addr) = value;
+    params_clamp();
+    g_params_dirty = 1;
+    return 0;
 }
 
 static void mb_reply(uint8_t *frame, uint16_t len)
 {
-    uint16_t crc = crc16(frame, len);
+    uint16_t crc = crc16_modbus(frame, len);
     frame[len++] = (uint8_t)(crc & 0xFF);
     frame[len++] = (uint8_t)(crc >> 8);
     /* 应答必须在帧间隔内发出，超时 100 ms 足够 8~20 字节 */
@@ -101,6 +190,7 @@ static void mb_exception(const uint8_t *req, uint8_t code)
 static void pack_bits(uint8_t *rsp, uint16_t count, uint8_t (*get)(uint16_t), uint16_t start)
 {
     uint8_t bytes = (uint8_t)((count + 7) / 8);
+
     rsp[2] = bytes;
     memset(&rsp[3], 0, bytes);
     for (uint16_t i = 0; i < count; i++)
@@ -109,11 +199,55 @@ static void pack_bits(uint8_t *rsp, uint16_t count, uint8_t (*get)(uint16_t), ui
     }
 }
 
+/* 读位类（FC01/FC02）*/
+static void mb_read_bits(const uint8_t *req, uint8_t *rsp, uint16_t *rsp_len,
+                         uint16_t start, uint16_t count, uint16_t max,
+                         uint8_t (*get)(uint16_t))
+{
+    if (count == 0 || (start + count) > max)
+    {
+        mb_exception(req, 0x02);
+        return;
+    }
+    rsp[0] = req[0];
+    rsp[1] = req[1];
+    pack_bits(rsp, count, get, start);
+    *rsp_len = (uint16_t)(3 + rsp[2]);
+}
+
+/* 写多个寄存器（FC16）：先整帧校验，全部合法才落盘，避免半写 */
+static void mb_write_regs(const uint8_t *req, uint16_t len, uint8_t *rsp, uint16_t *rsp_len)
+{
+    uint16_t start = (uint16_t)((req[2] << 8) | req[3]);
+    uint16_t count = (uint16_t)((req[4] << 8) | req[5]);
+    uint8_t  bytes = req[6];
+
+    if (count == 0 || count > 8 || bytes != count * 2 ||
+        len < (uint16_t)(9 + bytes))
+    {
+        mb_exception(req, 0x03); /* 非法数据值 */
+        return;
+    }
+    if ((start + count) > MB_REG_WR_NUM)
+    {
+        mb_exception(req, 0x02); /* 含只读或越界地址 */
+        return;
+    }
+
+    for (uint16_t i = 0; i < count; i++)
+    {
+        reg_write((uint16_t)(start + i), (uint16_t)((req[7 + i * 2] << 8) | req[8 + i * 2]));
+    }
+
+    memcpy(rsp, req, 6); /* 回显：地址 + 功能码 + 起始 + 数量 */
+    *rsp_len = 6;
+}
+
 static void mb_handle(const uint8_t *req, uint16_t len)
 {
     if (len < 8) return;                              /* 最短帧：地址+功能+4字段+CRC */
     if (req[0] != MODBUS_SLAVE_ADDR) return;          /* 非本站 */
-    if (crc16(req, (uint16_t)(len - 2)) !=
+    if (crc16_modbus(req, (uint16_t)(len - 2)) !=
         (uint16_t)(req[len - 2] | (req[len - 1] << 8))) return; /* CRC 错，丢弃 */
 
     uint8_t  fc     = req[1];
@@ -124,28 +258,12 @@ static void mb_handle(const uint8_t *req, uint16_t len)
 
     switch (fc)
     {
-    case 0x01: /* 读线圈：状态取自 s_coils 缓存 */
-        if (arg == 0 || (start + arg) > MB_COIL_NUM)
-        {
-            mb_exception(req, 0x02);
-            return;
-        }
-        rsp[0] = req[0];
-        rsp[1] = fc;
-        pack_bits(rsp, arg, coil_read, start);
-        rsp_len = (uint16_t)(3 + rsp[2]);
+    case 0x01: /* 读线圈 */
+        mb_read_bits(req, rsp, &rsp_len, start, arg, MB_COIL_NUM, coil_read);
         break;
 
-    case 0x02: /* 读离散输入：拨码与光耦 */
-        if (arg == 0 || (start + arg) > MB_DI_NUM)
-        {
-            mb_exception(req, 0x02);
-            return;
-        }
-        rsp[0] = req[0];
-        rsp[1] = fc;
-        pack_bits(rsp, arg, di_read, start);
-        rsp_len = (uint16_t)(3 + rsp[2]);
+    case 0x02: /* 读离散输入 */
+        mb_read_bits(req, rsp, &rsp_len, start, arg, MB_DI_NUM, di_read);
         break;
 
     case 0x03: /* 读保持寄存器 */
@@ -155,12 +273,14 @@ static void mb_handle(const uint8_t *req, uint16_t len)
             mb_exception(req, 0x02);
             return;
         }
-        regs_refresh();
-        rsp[0] = req[0]; rsp[1] = fc; rsp[2] = (uint8_t)(arg * 2);
+        rsp[0] = req[0];
+        rsp[1] = fc;
+        rsp[2] = (uint8_t)(arg * 2);
         for (uint16_t i = 0; i < arg; i++)
         {
-            rsp[3 + i * 2]     = (uint8_t)(s_regs[start + i] >> 8);
-            rsp[4 + i * 2]     = (uint8_t)(s_regs[start + i] & 0xFF);
+            uint16_t v = reg_read((uint16_t)(start + i));
+            rsp[3 + i * 2] = (uint8_t)(v >> 8);
+            rsp[4 + i * 2] = (uint8_t)(v & 0xFF);
         }
         rsp_len = (uint16_t)(3 + arg * 2);
         break;
@@ -171,10 +291,24 @@ static void mb_handle(const uint8_t *req, uint16_t len)
             mb_exception(req, 0x02);
             return;
         }
-        s_coils[start] = (arg == 0xFF00) ? 1 : 0;
-        coil_apply(start, s_coils[start]);
-        memcpy(rsp, req, 6); /* 原样回显地址/功能/地址/值 */
+        coil_write(start, (arg == 0xFF00) ? 1 : 0);
+        memcpy(rsp, req, 6); /* 原样回显 */
         rsp_len = 6;
+        break;
+
+    case 0x06: /* 写单个保持寄存器 */
+        if (start >= MB_REG_WR_NUM)
+        {
+            mb_exception(req, 0x02);
+            return;
+        }
+        reg_write(start, arg);
+        memcpy(rsp, req, 6);
+        rsp_len = 6;
+        break;
+
+    case 0x10: /* 写多个保持寄存器 */
+        mb_write_regs(req, len, rsp, &rsp_len);
         break;
 
     default:
@@ -182,7 +316,7 @@ static void mb_handle(const uint8_t *req, uint16_t len)
         return;
     }
 
-    mb_reply(rsp, rsp_len);
+    if (rsp_len) mb_reply(rsp, rsp_len);
 }
 
 static void modbus_task(void *argument)
@@ -241,7 +375,7 @@ static const osThreadAttr_t s_modbus_task_attr = {
 void modbus_init(void)
 {
     memset(s_coils, 0, sizeof(s_coils));
-    regs_refresh();
+    params_load();
 
     /* 中断优先级必须 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY(5)，否则会破坏 RTOS 临界区 */
     HAL_NVIC_SetPriority(USART2_IRQn, 5, 0);
