@@ -12,12 +12,13 @@
 #define PARAMS_FLASH_ADDR 0x0800FC00U /* 64 KB 芯片的最后一页（1 KB）*/
 #define PARAMS_MAGIC      0x50415241U /* "PARA" */
 
-/* Flash 中的落盘布局：magic + 参数 + CRC，长度 20 字节且为偶数，满足半字编程 */
+/* Flash 中的落盘布局：magic + 参数 + 称重校准 + CRC，长度为偶数，满足半字编程 */
 typedef struct
 {
-    uint32_t magic;
-    params_t param;
-    uint16_t crc;
+    uint32_t    magic;
+    params_t    param;
+    weigh_cal_t cal;
+    uint16_t    crc;
 } params_flash_t;
 
 /* 出厂默认值，按说明书典型工况预设，现场按物料调整 */
@@ -39,6 +40,17 @@ static const params_t s_default = {
 
 params_t g_params;
 uint8_t  g_params_dirty;
+
+static weigh_cal_t s_cal; /* 称重校准运行副本，随参数一同落盘 */
+
+const weigh_cal_t *params_cal_get(void) { return &s_cal; }
+
+void params_cal_update(const weigh_cal_t *cal)
+{
+    if (!cal) return;
+    s_cal = *cal;
+    (void)params_save();
+}
 
 /* 参数寄存器地址（与 params_t 字段顺序严格一致）*/
 #define REG_PWM_MAIN  4
@@ -85,11 +97,13 @@ void params_load(void)
                                    (uint16_t)(sizeof(params_flash_t) - sizeof(uint16_t))))
     {
         g_params = flash->param;
+        s_cal    = flash->cal;
         g_params_dirty = 0;
     }
     else
     {
         g_params = s_default; /* 首次上电或数据损坏：用默认值，待 HMI 下发后再保存 */
+        s_cal    = (weigh_cal_t){0}; /* magic=0 → 未标定，head 走时长降级 */
         g_params_dirty = 0;
     }
     params_clamp();
@@ -103,6 +117,7 @@ uint8_t params_save(void)
 
     image.magic = PARAMS_MAGIC;
     image.param = g_params;
+    image.cal   = s_cal;
     image.crc   = crc16_modbus((const uint8_t *)&image,
                                (uint16_t)(sizeof(params_flash_t) - sizeof(uint16_t)));
 

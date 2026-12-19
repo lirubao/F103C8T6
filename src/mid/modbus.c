@@ -40,11 +40,12 @@
 #define MB_BUF_SIZE     64   /* 帧缓冲，满足常规 HMI 读写 */
 #define MB_GAP_MS       2    /* 帧间静默阈值：115200 下 3.5 字符约 0.3 ms，取 2 ms 留余量 */
 
-#define MB_COIL_NUM     10
+#define MB_COIL_NUM     12
 #define MB_COIL_CMD     3    /* 3 号及之后为命令型线圈（执行后自动归零）*/
 #define MB_DI_NUM       8
 #define MB_REG_NUM      24
 #define MB_REG_WR_NUM   13   /* 4x 中可写的参数区 0~12（PARAM_REG_NUM）*/
+#define MB_REG_CAL_REF  13   /* 标定砝码重量（0.1g），配合命令线圈 11 */
 #define MB_REG_STATUS   16   /* 状态字 */
 #define MB_REG_WEIGHT   17   /* 当前重量 */
 #define MB_REG_COUNT    18   /* 累计包数 */
@@ -72,7 +73,8 @@ static uint8_t  s_coils[MB_COIL_NUM]; /* 仅 0~2 有意义，命令型线圈读�
 static uint8_t  s_run;                /* 运行中 */
 static uint16_t s_count;              /* 计数 */
 static uint16_t s_alarm = ALARM_NONE; /* 报警码 */
-static uint16_t s_weight;             /* 当前重量，待 CS5551 驱动接入 */
+static uint16_t s_weight;             /* 当前重量，由 app 层周期更新 */
+static uint16_t s_cal_ref;            /* 标定砝码重量（0.1g）*/
 
 /* ── 门控：TC118S 反相驱动，INA 低 + INB 高 = 动作，双高 = 刹车/关闭 ── */
 static void door_write(uint16_t ina_pin, uint16_t inb_pin, uint8_t on)
@@ -130,6 +132,12 @@ static void coil_command(uint16_t addr)
         s_run = 0;
         if (s_actions && s_actions->on_discharge) s_actions->on_discharge();
         break;
+    case 10: /* 去皮：当前读数作零点 */
+        if (s_actions && s_actions->on_tare) s_actions->on_tare();
+        break;
+    case 11: /* 标定：按 4x13 的砝码重量换算比例 */
+        if (s_actions && s_actions->on_calibrate) s_actions->on_calibrate(s_cal_ref);
+        break;
     default: break;
     }
 }
@@ -185,6 +193,7 @@ static uint16_t reg_read(uint16_t addr)
 
     switch (addr)
     {
+    case MB_REG_CAL_REF: return s_cal_ref;
     case MB_REG_STATUS:  return status_word();
     case MB_REG_WEIGHT:  return s_weight;
     case MB_REG_COUNT:   return s_count;
@@ -197,6 +206,11 @@ static uint16_t reg_read(uint16_t addr)
 /* 返回 0 = 写入成功；1 = 地址只读或钩子未注册 */
 static uint8_t reg_write(uint16_t addr, uint16_t value)
 {
+    if (addr == MB_REG_CAL_REF) /* 标定砝码重量：协议层自持，不需要 app */
+    {
+        s_cal_ref = value;
+        return 0;
+    }
     if (addr >= MB_REG_WR_NUM) return 1;
     if (!s_params_hooks || !s_params_hooks->param_write) return 1;
     return s_params_hooks->param_write(addr, value);
@@ -422,6 +436,11 @@ void modbus_set_status(uint16_t (*fn)(void))
 void modbus_count_inc(void)
 {
     if (s_count < 0xFFFF) s_count++;
+}
+
+void modbus_weight_set(uint16_t weight)
+{
+    s_weight = weight;
 }
 
 void modbus_init(void)

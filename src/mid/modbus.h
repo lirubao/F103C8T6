@@ -48,6 +48,8 @@ typedef struct
     void (*on_stop)(void);      /**< 命令线圈 4：停止分装 */
     void (*on_reset)(void);     /**< 命令线圈 5：复位报警 */
     void (*on_discharge)(void); /**< 命令线圈 9：手动放料一次 */
+    void (*on_tare)(void);      /**< 命令线圈 10：去皮（当前重量作零点）*/
+    void (*on_calibrate)(uint16_t ref_g01); /**< 命令线圈 11：按 4x13 砝码重量标定 */
 } mb_actions_t;
 
 void modbus_register_params(const mb_params_hooks_t *h);
@@ -58,6 +60,9 @@ void modbus_set_status(uint16_t (*fn)(void));
 
 /* 累计包数 +1（app 层放料完成时调用）*/
 void modbus_count_inc(void);
+
+/* 更新当前重量（0.1 g，app 层周期调用）*/
+void modbus_weight_set(uint16_t weight);
 
 /* 必须在 osKernelInitialize() 之后调用（启动接收中断 + 创建 Modbus 任务） */
 void modbus_init(void);

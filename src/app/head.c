@@ -18,11 +18,13 @@
 #include "params.h"
 #include "pwm.h"
 #include "step.h"
+#include "weigh.h"
 
 #define HEAD_TICK_MS      10    /* 状态机节拍 */
 #define HEAD_REQ_TIMEOUT  10000 /* 到料后等放料请求超时 10 s */
+#define HEAD_FEED_TIMEOUT 15000 /* 加料阶段无进展超时（无料报警）*/
 
-/* 称重未接入前的降级时长 */
+/* 称重未标定时的降级时长 */
 #define FALLBACK_FAST_MS  1000
 #define FALLBACK_MID_MS   500
 #define FALLBACK_SLOW_MS  500
@@ -41,8 +43,22 @@ typedef enum
 static hd_state_t s_state;
 static uint32_t   s_t0;      /* 进入当前状态的时刻 */
 static uint8_t    s_run;     /* 自动循环标志 */
-static uint8_t    s_alarm;   /* 本头报警（等料超时）*/
+static uint8_t    s_alarm;   /* 本头报警 */
 static uint8_t    s_manual;  /* 手动放料：放完回 IDLE */
+static int16_t    s_weight;  /* 当前重量 0.1 g */
+
+/* 重量是否达到 goal（称重未标定时恒不成立，走时长降级）*/
+static uint8_t head_reached(int16_t goal)
+{
+    return (weigh_ready() && s_weight >= goal) ? 1 : 0;
+}
+
+/* 目标减量阈值，负数按 0 处理 */
+static int16_t head_threshold(uint16_t minus)
+{
+    int16_t th = (int16_t)g_params.target_weight - (int16_t)minus;
+    return (th < 0) ? 0 : th;
+}
 
 static void head_enter(hd_state_t st)
 {
@@ -121,24 +137,32 @@ static void head_process(void)
     switch (s_state)
     {
     case HD_FEED_FAST:
-        /* TODO(称重)：weight >= target - decel 时进入中加 */
-        if (head_elapsed() >= FALLBACK_FAST_MS)
+        /* 剩 target - decel 时转中加；未标定时按时长降级 */
+        if (head_reached(head_threshold(g_params.decel_weight)) ||
+            (!weigh_ready() && head_elapsed() >= FALLBACK_FAST_MS))
             head_feed(g_params.pwm_main_mid, HD_FEED_MID);
+        else if (head_elapsed() >= HEAD_FEED_TIMEOUT)
+            goto feed_alarm;
         break;
 
     case HD_FEED_MID:
-        /* TODO(称重)：进入慢加阈值可由 decel_weight 细分 */
-        if (head_elapsed() >= FALLBACK_MID_MS)
+        if (head_reached(head_threshold((uint16_t)(g_params.decel_weight / 2))) ||
+            (!weigh_ready() && head_elapsed() >= FALLBACK_MID_MS))
             head_feed(g_params.pwm_main_slow, HD_FEED_SLOW);
+        else if (head_elapsed() >= HEAD_FEED_TIMEOUT)
+            goto feed_alarm;
         break;
 
     case HD_FEED_SLOW:
-        /* TODO(称重)：weight >= target 时视为到料 */
-        if (head_elapsed() >= FALLBACK_SLOW_MS)
+        /* 到达目标重量即停振到料 */
+        if (head_reached((int16_t)g_params.target_weight) ||
+            (!weigh_ready() && head_elapsed() >= FALLBACK_SLOW_MS))
         {
-            pwm_enable(0);      /* 到料停振 */
+            pwm_enable(0);
             head_enter(HD_READY);
         }
+        else if (head_elapsed() >= HEAD_FEED_TIMEOUT)
+            goto feed_alarm;
         break;
 
     case HD_READY:
@@ -186,6 +210,12 @@ static void head_process(void)
     default:
         break;
     }
+    return;
+
+feed_alarm:
+    s_alarm = 1;        /* 加料超时：多数是料盘无料 */
+    buzzer_set(1);
+    head_stop();
 }
 
 static void head_task(void *argument)
@@ -194,9 +224,35 @@ static void head_task(void *argument)
 
     for (;;)
     {
+        /* 采样一次重量并同步给 Modbus（寄存器 4x17，按 16 位有符号解析）*/
+        (void)weigh_read_raw();
+        s_weight = weigh_grams();
+        modbus_weight_set((uint16_t)s_weight);
+
         head_process();
         osDelay(HEAD_TICK_MS);
     }
+}
+
+/* 去皮：当前读数作零点，随即落盘 */
+static void head_tare(void)
+{
+    weigh_cal_t cal;
+
+    weigh_tare();
+    weigh_get_cal(&cal);
+    params_cal_update(&cal);
+}
+
+/* 标定：秤上放 ref_g01（0.1g）砝码后调用 */
+static void head_calibrate(uint16_t ref_g01)
+{
+    weigh_cal_t cal;
+
+    if (ref_g01 == 0) return;
+    weigh_calibrate(ref_g01);
+    weigh_get_cal(&cal);
+    params_cal_update(&cal);
 }
 
 static const osThreadAttr_t s_head_task_attr = {
@@ -211,12 +267,15 @@ static const mb_actions_t s_actions = {
     .on_stop      = head_stop,
     .on_reset     = head_reset,
     .on_discharge = head_discharge,
+    .on_tare      = head_tare,
+    .on_calibrate = head_calibrate,
 };
 
 void head_init(void)
 {
     step_init();
     gate_init();
+    weigh_init(params_cal_get()); /* 加载已保存的零点/比例 */
     head_enter(HD_IDLE);
 
     modbus_register_actions(&s_actions);

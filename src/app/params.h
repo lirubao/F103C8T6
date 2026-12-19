@@ -11,6 +11,7 @@
 #define __PARAMS_H
 
 #include <stdint.h>
+#include "weigh.h"
 
 /* 单位：重量 0.1 g；占空比 ‰；时间 ms；速度 脉冲/s；补偿 0.01 g */
 typedef struct
@@ -40,5 +41,9 @@ void    params_load(void);            /* 上电加载；校验失败则取默认
 uint8_t params_save(void);            /* 0 = 保存成功，1 = 失败 */
 void    params_restore_default(void); /* 恢复出厂默认（仅 RAM，需再保存） */
 void    params_clamp(void);           /* 按量程钳制越界值 */
+
+/* 称重校准值：与工艺参数同页保存 */
+const weigh_cal_t *params_cal_get(void);
+void params_cal_update(const weigh_cal_t *cal); /* 立即写 Flash */
 
 #endif /* __PARAMS_H */
