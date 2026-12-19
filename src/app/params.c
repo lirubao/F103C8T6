@@ -6,6 +6,7 @@
 #include "stm32f1xx_hal.h"
 #include "crc16.h"
 #include "modbus.h"
+#include "pwm.h"
 #include "params.h"
 
 #define PARAMS_FLASH_ADDR 0x0800FC00U /* 64 KB 芯片的最后一页（1 KB）*/
@@ -33,6 +34,22 @@ static const params_t s_default = {
 params_t g_params;
 uint8_t  g_params_dirty;
 
+/* params_t 字段顺序与 Modbus 寄存器地址一致：
+ * 0 target_weight  1 tol_up  2 tol_down
+ * 3 pwm_main       4 pwm_sub            ← PWM 通道
+ * 5 step_speed     6 step_jog
+ */
+#define REG_PWM_MAIN 3
+#define REG_PWM_SUB  4
+
+/* 参数变更后，钳制 + 同步 PWM 占空比（app → bsp 单向，合法）*/
+static void sync_pwm(void)
+{
+    params_clamp();
+    pwm_set(PWM_MAIN, g_params.pwm_main);
+    pwm_set(PWM_SUB,  g_params.pwm_sub);
+}
+
 void params_clamp(void)
 {
     if (g_params.pwm_main > 1000) g_params.pwm_main = 1000;
@@ -45,6 +62,7 @@ void params_restore_default(void)
 {
     g_params = s_default;
     g_params_dirty = 1;
+    sync_pwm(); /* 默认值立即生效 */
 }
 
 void params_load(void)
@@ -125,8 +143,12 @@ static uint8_t hk_param_write(uint16_t addr, uint16_t val)
 {
     if (addr >= 7) return 1;
     ((uint16_t *)&g_params)[addr] = val;
-    params_clamp();
     g_params_dirty = 1;
+    params_clamp(); /* 所有字段可能越界：pwm 1000、step 20000、jog 10000 */
+
+    /* PWM 变更同步到 bsp（clamp 之后，用钳制后的值）*/
+    if (addr == REG_PWM_MAIN) pwm_set(PWM_MAIN, g_params.pwm_main);
+    if (addr == REG_PWM_SUB)  pwm_set(PWM_SUB,  g_params.pwm_sub);
     return 0;
 }
 
@@ -142,4 +164,8 @@ void params_init(void)
 {
     params_load();
     modbus_register_params(&s_hooks);
+
+    /* 启动 TIM4 PWM 并应用初始占空比（默认 50% + 30%）*/
+    pwm_start();
+    sync_pwm();
 }
