@@ -46,4 +46,8 @@ void weigh_calibrate(uint16_t ref_g01);
 /* 读取当前校准值（供 app 保存到 Flash）*/
 void weigh_get_cal(weigh_cal_t *out);
 
+/* 诊断：最近一帧原始字节，idx=0 → byte0/1，idx=1 → byte2/3
+ * 用于确认 SPI 帧对齐（接上传感器后看 4x21/4x22 是否有合理变化）*/
+uint16_t weigh_dbg_word(uint8_t idx);
+
 #endif /* __WEIGH_H */

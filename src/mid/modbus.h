@@ -64,6 +64,9 @@ void modbus_count_inc(void);
 /* 更新当前重量（0.1 g，app 层周期调用）*/
 void modbus_weight_set(uint16_t weight);
 
+/* 诊断原始码：raw_hi/raw_lo 对应最近一帧的 4 个字节（4x21/4x22）*/
+void modbus_dbg_set(uint16_t word0, uint16_t word1);
+
 /* 必须在 osKernelInitialize() 之后调用（启动接收中断 + 创建 Modbus 任务） */
 void modbus_init(void);
 

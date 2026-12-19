@@ -228,6 +228,7 @@ static void head_task(void *argument)
         (void)weigh_read_raw();
         s_weight = weigh_grams();
         modbus_weight_set((uint16_t)s_weight);
+        modbus_dbg_set(weigh_dbg_word(0), weigh_dbg_word(1));
 
         head_process();
         osDelay(HEAD_TICK_MS);

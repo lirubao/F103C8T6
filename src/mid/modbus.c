@@ -21,6 +21,7 @@
  *   8  称斗开门(ms)     9 关门稳定(ms) 10 重量补偿(0.01g)
  *   11 步进速度(pps)    12 点动步数              ← 以上可写
  *   16 状态字   17 当前重量   18 累计包数   19 报警码   20 固件版本
+ *   21/22 诊断：最近一帧原始字节（byte0/1、byte2/3）
  *                                               ← 以上只读
  *
  * 状态字位（寄存器 16）：见 modbus.h 的 ST_* 定义（bit0~bit7）
@@ -51,6 +52,8 @@
 #define MB_REG_COUNT    18   /* 累计包数 */
 #define MB_REG_ALARM    19   /* 报警码 */
 #define MB_REG_VERSION  20   /* 固件版本 */
+#define MB_REG_DBG0     21   /* 诊断：原始帧 byte0/1 */
+#define MB_REG_DBG1     22   /* 诊断：原始帧 byte2/3 */
 #define MB_FW_VERSION   0x0101
 
 /* 状态字位定义见 modbus.h（ST_*），
@@ -75,6 +78,7 @@ static uint16_t s_count;              /* 计数 */
 static uint16_t s_alarm = ALARM_NONE; /* 报警码 */
 static uint16_t s_weight;             /* 当前重量，由 app 层周期更新 */
 static uint16_t s_cal_ref;            /* 标定砝码重量（0.1g）*/
+static uint16_t s_dbg[2];             /* 诊断：最近一帧原始字节 */
 
 /* ── 门控：TC118S 反相驱动，INA 低 + INB 高 = 动作，双高 = 刹车/关闭 ── */
 static void door_write(uint16_t ina_pin, uint16_t inb_pin, uint8_t on)
@@ -199,6 +203,8 @@ static uint16_t reg_read(uint16_t addr)
     case MB_REG_COUNT:   return s_count;
     case MB_REG_ALARM:   return s_alarm;
     case MB_REG_VERSION: return MB_FW_VERSION;
+    case MB_REG_DBG0:    return s_dbg[0];
+    case MB_REG_DBG1:    return s_dbg[1];
     default: return 0; /* 预留区 */
     }
 }
@@ -441,6 +447,12 @@ void modbus_count_inc(void)
 void modbus_weight_set(uint16_t weight)
 {
     s_weight = weight;
+}
+
+void modbus_dbg_set(uint16_t word0, uint16_t word1)
+{
+    s_dbg[0] = word0;
+    s_dbg[1] = word1;
 }
 
 void modbus_init(void)

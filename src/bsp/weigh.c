@@ -22,16 +22,22 @@ static uint8_t  s_idx;
 static uint8_t  s_filled;
 static int32_t  s_sum;
 static int32_t  s_last_raw;
+static uint8_t  s_dbg[4]; /* 最近一帧的原始字节，供 HMI 诊断 SPI 对齐 */
 
-/* 读一帧：CS 低 → 24 位 → CS 高 */
+/* 读一帧：CS 低 → 24 位 → CS 高；额外多读 1 字节用于诊断对齐 */
 static int32_t cs5551_read_frame(void)
 {
-    uint8_t rx[3] = {0, 0, 0};
+    uint8_t rx[4] = {0, 0, 0, 0};
 
     HAL_GPIO_WritePin(BOARD_ADC_PORT, BOARD_ADC_CS_PIN, GPIO_PIN_RESET);
     /* dummy 发送 0x00 取回 SDO 数据；CS 由软件管理，HAL 不做 NSS 动作 */
-    HAL_SPI_Receive(&hspi2, rx, 3, 20);
+    HAL_SPI_Receive(&hspi2, rx, 4, 20);
     HAL_GPIO_WritePin(BOARD_ADC_PORT, BOARD_ADC_CS_PIN, GPIO_PIN_SET);
+
+    s_dbg[0] = rx[0];
+    s_dbg[1] = rx[1];
+    s_dbg[2] = rx[2];
+    s_dbg[3] = rx[3];
 
     /* 24 位二补码符号扩展 */
     int32_t raw = ((int32_t)rx[0] << 16) | ((int32_t)rx[1] << 8) | rx[2];
@@ -121,4 +127,10 @@ void weigh_calibrate(uint16_t ref_g01)
 void weigh_get_cal(weigh_cal_t *out)
 {
     if (out) *out = s_cal;
+}
+
+uint16_t weigh_dbg_word(uint8_t idx)
+{
+    idx = (uint8_t)((idx & 1U) * 2U);
+    return (uint16_t)((s_dbg[idx] << 8) | s_dbg[idx + 1]);
 }
