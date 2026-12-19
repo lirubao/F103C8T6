@@ -53,15 +53,3 @@ void pwm_set(pwm_ch_t ch, uint16_t duty)
     default: break;
     }
 }
-
-void pwm_all_on(void)
-{
-    pwm_set(PWM_MAIN, 1000);
-    pwm_set(PWM_SUB,  1000);
-}
-
-void pwm_all_off(void)
-{
-    pwm_set(PWM_MAIN, 0);
-    pwm_set(PWM_SUB,  0);
-}

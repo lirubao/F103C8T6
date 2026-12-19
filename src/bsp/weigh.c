@@ -16,10 +16,11 @@
 static weigh_cal_t s_cal;
 static uint8_t     s_ready;
 
-/* 滤波：环形缓冲保存最近 N 个原始码 */
+/* 滤波：环形缓冲 + 增量求和，单次采样 O(1) 而不是遍历求和 */
 static int32_t  s_buf[WEIGH_FILTER_N];
 static uint8_t  s_idx;
 static uint8_t  s_filled;
+static int32_t  s_sum;
 static int32_t  s_last_raw;
 
 /* 读一帧：CS 低 → 24 位 → CS 高 */
@@ -45,6 +46,7 @@ void weigh_init(const weigh_cal_t *cal)
 
     s_idx = 0;
     s_filled = 0;
+    s_sum = 0;
     s_last_raw = 0;
     s_cal = (weigh_cal_t){0};
     s_ready = 0;
@@ -60,14 +62,20 @@ int32_t weigh_read_raw(void)
 {
     int32_t raw = cs5551_read_frame();
 
-    s_buf[s_idx] = raw;
+    if (s_filled < WEIGH_FILTER_N)
+    {
+        s_buf[s_idx] = raw;
+        s_sum += raw;
+        s_filled++;
+    }
+    else
+    {
+        s_sum += raw - s_buf[s_idx]; /* 减去被覆盖的旧值 */
+        s_buf[s_idx] = raw;
+    }
     s_idx = (uint8_t)((s_idx + 1) % WEIGH_FILTER_N);
-    if (s_filled < WEIGH_FILTER_N) s_filled++;
 
-    int32_t sum = 0;
-    for (uint8_t i = 0; i < s_filled; i++) sum += s_buf[i];
-
-    s_last_raw = sum / s_filled;
+    s_last_raw = s_sum / s_filled;
     return s_last_raw;
 }
 

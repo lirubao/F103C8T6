@@ -31,8 +31,4 @@ uint8_t pwm_is_on(void);
 /* 设置占空比，duty 取值 0~1000 (‰)；超出自动钳制 */
 void pwm_set(pwm_ch_t ch, uint16_t duty);
 
-/* 一键全开 / 全关，等价于 pwm_set(ch, 1000/0) 但更语义化 */
-void pwm_all_on(void);
-void pwm_all_off(void);
-
 #endif /* __PWM_H */
