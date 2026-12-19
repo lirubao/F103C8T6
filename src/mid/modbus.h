@@ -6,7 +6,7 @@
  * 注意：Modbus 运行期间禁止调用 uart_puts/printf，否则会插入字节破坏报文帧。
  *
  * 分层说明：本模块属 mid/ 中间件层，不依赖 app 业务代码。
- * 业务参数读写通过 modbus_register_params() 由 app/params 层注入钩子。
+ * 业务动作与状态通过 modbus_register_params() / modbus_set_status() 由 app 层注入。
  */
 #ifndef __MODBUS_H
 #define __MODBUS_H
@@ -16,22 +16,48 @@
 /* 从站地址（1~247） */
 #define MODBUS_SLAVE_ADDR 1U
 
+/* 状态字位定义（寄存器 4x16，app 层通过 modbus_set_status() 补充业务位）*/
+#define ST_RUN      (1u << 0) /* 运行中 */
+#define ST_READY    (1u << 1) /* 就绪（无报警且未运行）*/
+#define ST_ALARM    (1u << 2) /* 有报警 */
+#define ST_WEIGH_OK (1u << 3) /* 称重到位，等待放料请求 */
+#define ST_DIRTY    (1u << 4) /* 参数已修改未保存 */
+#define ST_PWM      (1u << 5) /* 振动输出中 */
+#define ST_STEP     (1u << 6) /* 步进运行中 */
+#define ST_DOOR     (1u << 7) /* 放料中（门打开）*/
+
 /**
- * @brief 参数区回调钩子（app/params 层注册）
+ * @brief 参数区与动作回调钩子（app 层注册）
  *
- * modbus 是纯协议栈，不知道业务参数的存储形式；业务层实现这 5 个回调，
- * 在 modbus_init() 之前通过 modbus_register_params() 注入。
+ * modbus 是纯协议栈，不知道业务参数的存储形式与动作实现；
+ * 业务层实现这些回调，在 modbus_init() 之前通过 modbus_register_params() 注入。
  */
 typedef struct
 {
     uint8_t  (*is_dirty)(void);                 /**< 参数未保存 → 状态字 bit4 */
     uint8_t  (*do_save)(void);                  /**< 保存参数，返回 0=成功；命令线圈 7 */
     void     (*do_restore_default)(void);       /**< 恢复默认；命令线圈 8 */
-    uint16_t (*param_read)(uint16_t addr);       /**< 读参数寄存器 0~6 */
+    uint16_t (*param_read)(uint16_t addr);       /**< 读参数寄存器 0~12 */
     uint8_t  (*param_write)(uint16_t addr, uint16_t val); /**< 写参数寄存器，返回 0=OK */
 } mb_params_hooks_t;
 
+/* 命令动作钩子（app/head 层注册）*/
+typedef struct
+{
+    void (*on_start)(void);     /**< 命令线圈 3：启动分装 */
+    void (*on_stop)(void);      /**< 命令线圈 4：停止分装 */
+    void (*on_reset)(void);     /**< 命令线圈 5：复位报警 */
+    void (*on_discharge)(void); /**< 命令线圈 9：手动放料一次 */
+} mb_actions_t;
+
 void modbus_register_params(const mb_params_hooks_t *h);
+void modbus_register_actions(const mb_actions_t *a);
+
+/* 业务状态位回调（返回 ST_* 组合，可为 NULL）*/
+void modbus_set_status(uint16_t (*fn)(void));
+
+/* 累计包数 +1（app 层放料完成时调用）*/
+void modbus_count_inc(void);
 
 /* 必须在 osKernelInitialize() 之后调用（启动接收中断 + 创建 Modbus 任务） */
 void modbus_init(void);

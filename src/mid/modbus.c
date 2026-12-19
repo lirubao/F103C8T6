@@ -5,24 +5,26 @@
  * ── 寄存器表（威纶通 HMI 交互用）──────────────────────────────────────────
  * 线圈 0x（FC01/05，HMI 用位按钮/开关）
  *   0 蜂鸣器(PA1)      电平型，1=响
- *   1 振门             电平型，1=动作
- *   2 抖门             电平型，1=动作
- *   3 启动 / 4 停止 / 5 复位 / 6 计数清零 / 7 参数保存 / 8 恢复默认
+ *   1 振门/称斗门      电平型，1=动作
+ *   2 抖门/集料门      电平型，1=动作
+ *   3 启动 / 4 停止 / 5 复位 / 6 计数清零
+ *   7 参数保存 / 8 恢复默认 / 9 手动放料
  *                      命令型：写 1 执行后自动归零，读恒为 0
  *
  * 离散输入 1x（FC02，只读）
- *   0 光耦SN1  1 光耦SN2  2 运行中  3 就绪  4 报警  5 参数未保存  6~7 预留
+ *   0 光耦SN1(YX放料请求)  1 光耦SN2  2 运行中  3 就绪  4 报警
+ *   5 参数未保存  6~7 预留
  *
  * 保持/输入寄存器 4x（FC03/04/06/16）
- *   0 目标重量(0.1g)   1 上容差   2 下容差   3 主振占空比(‰)
- *   4 副振占空比(‰)    5 步进速度(脉冲/s)   6 点动步数        ← 以上可写
- *   7~9 预留            10 状态字  11 当前重量  12 计数
- *   13 报警码           14 固件版本  15 预留                  ← 只读
+ *   0  目标重量(0.1g)   1 上偏重量   2 下偏重量   3 减速重量
+ *   4  主振快加(‰)      5 主振中加   6 主振慢加   7 补料振动(‰)
+ *   8  称斗开门(ms)     9 关门稳定(ms) 10 重量补偿(0.01g)
+ *   11 步进速度(pps)    12 点动步数              ← 以上可写
+ *   16 状态字   17 当前重量   18 累计包数   19 报警码   20 固件版本
+ *                                               ← 以上只读
  *
- * 状态字位（寄存器 10）：bit0 运行 bit1 就绪 bit2 报警 bit3 称重到位
- *                         bit4 参数未保存 bit5 振动输出 bit6 步进运行
- *
- * 报警码（寄存器 13）：0=无 1=称重超时 2=ADC故障 3=参数保存失败 4=步进堵转(预留)
+ * 状态字位（寄存器 16）：见 modbus.h 的 ST_* 定义（bit0~bit7）
+ * 报警码（寄存器 19）：0=无 1=称重超时 2=ADC故障 3=参数保存失败 4=步进堵转(预留)
  *
  * 收帧方式：逐字节中断收 + 总线空闲（≥2 ms 无新字节）判为一帧结束。
  */
@@ -38,27 +40,28 @@
 #define MB_BUF_SIZE     64   /* 帧缓冲，满足常规 HMI 读写 */
 #define MB_GAP_MS       2    /* 帧间静默阈值：115200 下 3.5 字符约 0.3 ms，取 2 ms 留余量 */
 
-#define MB_COIL_NUM     9
+#define MB_COIL_NUM     10
 #define MB_COIL_CMD     3    /* 3 号及之后为命令型线圈（执行后自动归零）*/
 #define MB_DI_NUM       8
-#define MB_REG_NUM      16
-#define MB_REG_WR_NUM   7    /* 4x 中可写的地址范围 0~6 */
-#define MB_FW_VERSION   0x0100
+#define MB_REG_NUM      24
+#define MB_REG_WR_NUM   13   /* 4x 中可写的参数区 0~12（PARAM_REG_NUM）*/
+#define MB_REG_STATUS   16   /* 状态字 */
+#define MB_REG_WEIGHT   17   /* 当前重量 */
+#define MB_REG_COUNT    18   /* 累计包数 */
+#define MB_REG_ALARM    19   /* 报警码 */
+#define MB_REG_VERSION  20   /* 固件版本 */
+#define MB_FW_VERSION   0x0101
 
-/* 状态字位定义 */
-#define ST_RUN      (1u << 0)
-#define ST_READY    (1u << 1)
-#define ST_ALARM    (1u << 2)
-#define ST_WEIGH_OK (1u << 3) /* 待称重驱动接入 */
-#define ST_DIRTY    (1u << 4)
-#define ST_PWM      (1u << 5) /* 待 PWM 驱动接入 */
-#define ST_STEP     (1u << 6) /* 待步进驱动接入 */
+/* 状态字位定义见 modbus.h（ST_*），
+ * 本文件只负责把协议层状态与 app 层业务状态合并 */
 
 /* 报警码 */
 #define ALARM_NONE      0
 #define ALARM_SAVE_FAIL 3
 
 static const mb_params_hooks_t *s_params_hooks; /* app/params 层注入 */
+static const mb_actions_t      *s_actions;      /* app/head 层注入 */
+static uint16_t (*s_status_cb)(void);           /* app 层业务状态位 */
 
 static uint8_t  s_rx_buf[MB_BUF_SIZE];
 static volatile uint16_t s_rx_len;
@@ -88,23 +91,32 @@ static uint16_t status_word(void)
     if (pwm_is_on())                            st |= ST_PWM;
     if (s_params_hooks && s_params_hooks->is_dirty && s_params_hooks->is_dirty())
                                                 st |= ST_DIRTY;
+    if (s_status_cb)                            st |= s_status_cb(); /* 业务状态位 */
+
     return st;
 }
 
-/* 命令型线圈：启动/停止/复位/清零/保存/恢复默认 */
+/* 命令型线圈：启动/停止/复位/清零/保存/恢复默认/手动放料 */
 static void coil_command(uint16_t addr)
 {
     switch (addr)
     {
-    case 3: /* 启动：有报警时拒绝；run=1 时开启 PWM 输出 */
+    case 3: /* 启动：有报警时拒绝 */
         if (s_alarm == ALARM_NONE)
         {
             s_run = 1;
-            pwm_enable(1);
+            if (s_actions && s_actions->on_start) s_actions->on_start();
         }
         break;
-    case 4: s_run = 0; pwm_enable(0); break;
-    case 5: s_run = 0; s_alarm = ALARM_NONE; pwm_enable(0); break;
+    case 4: /* 停止 */
+        if (s_actions && s_actions->on_stop) s_actions->on_stop();
+        s_run = 0;
+        break;
+    case 5: /* 复位 */
+        if (s_actions && s_actions->on_reset) s_actions->on_reset();
+        s_run = 0;
+        s_alarm = ALARM_NONE;
+        break;
     case 6: s_count = 0; break;
     case 7: /* 参数保存（app 层通过钩子注入）*/
         if (s_params_hooks && s_params_hooks->do_save &&
@@ -113,6 +125,10 @@ static void coil_command(uint16_t addr)
     case 8: /* 恢复默认（app 层实现）*/
         if (s_params_hooks && s_params_hooks->do_restore_default)
             s_params_hooks->do_restore_default();
+        break;
+    case 9: /* 手动放料一次（待机状态清空秤斗）*/
+        s_run = 0;
+        if (s_actions && s_actions->on_discharge) s_actions->on_discharge();
         break;
     default: break;
     }
@@ -169,11 +185,11 @@ static uint16_t reg_read(uint16_t addr)
 
     switch (addr)
     {
-    case 10: return status_word();
-    case 11: return s_weight;
-    case 12: return s_count;
-    case 13: return s_alarm;
-    case 14: return MB_FW_VERSION;
+    case MB_REG_STATUS:  return status_word();
+    case MB_REG_WEIGHT:  return s_weight;
+    case MB_REG_COUNT:   return s_count;
+    case MB_REG_ALARM:   return s_alarm;
+    case MB_REG_VERSION: return MB_FW_VERSION;
     default: return 0; /* 预留区 */
     }
 }
@@ -391,6 +407,21 @@ static const osThreadAttr_t s_modbus_task_attr = {
 void modbus_register_params(const mb_params_hooks_t *h)
 {
     s_params_hooks = h;
+}
+
+void modbus_register_actions(const mb_actions_t *a)
+{
+    s_actions = a;
+}
+
+void modbus_set_status(uint16_t (*fn)(void))
+{
+    s_status_cb = fn;
+}
+
+void modbus_count_inc(void)
+{
+    if (s_count < 0xFFFF) s_count++;
 }
 
 void modbus_init(void)

@@ -20,13 +20,19 @@ typedef struct
     uint16_t crc;
 } params_flash_t;
 
-/* 出厂默认值，后续按工艺调整 */
+/* 出厂默认值，按说明书典型工况预设，现场按物料调整 */
 static const params_t s_default = {
     .target_weight = 500, /* 50.0 g */
     .tol_up        = 10,  /* +1.0 g */
     .tol_down      = 10,  /* -1.0 g */
-    .pwm_main      = 500, /* 50% */
-    .pwm_sub       = 300, /* 30% */
+    .decel_weight  = 100, /* 剩 10 g 开始减速 */
+    .pwm_main      = 800, /* 快加 80% */
+    .pwm_main_mid  = 500, /* 中加 50% */
+    .pwm_main_slow = 300, /* 慢加 30% */
+    .pwm_sub       = 500, /* 补料振动 50% */
+    .door_open_ms  = 300, /* 开门放料 300 ms */
+    .settle_ms     = 500, /* 关门后稳定 500 ms */
+    .weight_comp   = 0,   /* 无补偿 */
     .step_speed    = 500, /* 500 脉冲/s */
     .step_jog      = 100,
 };
@@ -34,13 +40,9 @@ static const params_t s_default = {
 params_t g_params;
 uint8_t  g_params_dirty;
 
-/* params_t 字段顺序与 Modbus 寄存器地址一致：
- * 0 target_weight  1 tol_up  2 tol_down
- * 3 pwm_main       4 pwm_sub            ← PWM 通道
- * 5 step_speed     6 step_jog
- */
-#define REG_PWM_MAIN 3
-#define REG_PWM_SUB  4
+/* 参数寄存器地址（与 params_t 字段顺序严格一致）*/
+#define REG_PWM_MAIN  4
+#define REG_PWM_SUB   7
 
 /* 参数变更后，钳制 + 同步 PWM 占空比（app → bsp 单向，合法）*/
 static void sync_pwm(void)
@@ -52,10 +54,18 @@ static void sync_pwm(void)
 
 void params_clamp(void)
 {
-    if (g_params.pwm_main > 1000) g_params.pwm_main = 1000;
-    if (g_params.pwm_sub  > 1000) g_params.pwm_sub  = 1000;
-    if (g_params.step_speed > 20000) g_params.step_speed = 20000;
-    if (g_params.step_jog   > 10000) g_params.step_jog   = 10000;
+    if (g_params.pwm_main      > 1000) g_params.pwm_main      = 1000;
+    if (g_params.pwm_main_mid  > 1000) g_params.pwm_main_mid  = 1000;
+    if (g_params.pwm_main_slow > 1000) g_params.pwm_main_slow = 1000;
+    if (g_params.pwm_sub       > 1000) g_params.pwm_sub       = 1000;
+    if (g_params.tol_up        > 500)  g_params.tol_up        = 500;
+    if (g_params.tol_down      > 500)  g_params.tol_down      = 500;
+    if (g_params.door_open_ms  < 50)   g_params.door_open_ms  = 50;
+    if (g_params.door_open_ms  > 5000) g_params.door_open_ms  = 5000;
+    if (g_params.settle_ms     > 5000) g_params.settle_ms     = 5000;
+    if (g_params.weight_comp   > 1000) g_params.weight_comp   = 1000;
+    if (g_params.step_speed    > 20000) g_params.step_speed   = 20000;
+    if (g_params.step_jog      > 10000) g_params.step_jog     = 10000;
 }
 
 void params_restore_default(void)
@@ -135,16 +145,17 @@ static void     hk_restore_default(void)     { params_restore_default(); }
 
 static uint16_t hk_param_read(uint16_t addr)
 {
-    /* params_t 全为 uint16 无填充，7 个字段顺序与寄存器 0~6 一致 */
+    /* params_t 全为 uint16 无填充，字段顺序与寄存器 0~12 一致 */
+    if (addr >= PARAM_REG_NUM) return 0;
     return ((uint16_t *)&g_params)[addr];
 }
 
 static uint8_t hk_param_write(uint16_t addr, uint16_t val)
 {
-    if (addr >= 7) return 1;
+    if (addr >= PARAM_REG_NUM) return 1;
     ((uint16_t *)&g_params)[addr] = val;
     g_params_dirty = 1;
-    params_clamp(); /* 所有字段可能越界：pwm 1000、step 20000、jog 10000 */
+    params_clamp(); /* 所有字段可能越界：pwm 1000、时间 5000 等 */
 
     /* PWM 变更同步到 bsp（clamp 之后，用钳制后的值）*/
     if (addr == REG_PWM_MAIN) pwm_set(PWM_MAIN, g_params.pwm_main);
