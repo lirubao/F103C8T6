@@ -12,12 +12,33 @@
 
 #define PWM_ARR 999U /* 与 tim.c 里 htim4.Init.Period 保持一致 */
 
+static uint8_t s_enabled; /* 运行状态唯一来源；pwm_is_on() 只读这个 */
+
 void pwm_start(void)
 {
-    /* 同时启动两个通道；HAL 内部会使能 TIM4 计数器，不会重复 */
-    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1); /* 主振 PB6 */
-    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_2); /* 副振 PB7 */
+    /* 初始化：启动通道但输出关闭（s_enabled=0），等 enable(1) 才真输出波形 */
+    s_enabled = 0;
+    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1);
+    HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_2);
 }
+
+void pwm_enable(uint8_t enable)
+{
+    if (enable)
+    {
+        HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1);
+        HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_2);
+        s_enabled = 1;
+    }
+    else
+    {
+        HAL_TIM_PWM_Stop(&htim4, TIM_CHANNEL_1);
+        HAL_TIM_PWM_Stop(&htim4, TIM_CHANNEL_2);
+        s_enabled = 0;
+    }
+}
+
+uint8_t pwm_is_on(void) { return s_enabled; }
 
 void pwm_set(pwm_ch_t ch, uint16_t duty)
 {

@@ -33,6 +33,7 @@
 #include "buzzer.h"
 #include "crc16.h"
 #include "modbus.h"
+#include "pwm.h"
 
 #define MB_BUF_SIZE     64   /* 帧缓冲，满足常规 HMI 读写 */
 #define MB_GAP_MS       2    /* 帧间静默阈值：115200 下 3.5 字符约 0.3 ms，取 2 ms 留余量 */
@@ -84,6 +85,7 @@ static uint16_t status_word(void)
     if (s_run)                                  st |= ST_RUN;
     if (s_alarm == ALARM_NONE && !s_run)        st |= ST_READY;
     if (s_alarm != ALARM_NONE)                  st |= ST_ALARM;
+    if (pwm_is_on())                            st |= ST_PWM;
     if (s_params_hooks && s_params_hooks->is_dirty && s_params_hooks->is_dirty())
                                                 st |= ST_DIRTY;
     return st;
@@ -94,9 +96,15 @@ static void coil_command(uint16_t addr)
 {
     switch (addr)
     {
-    case 3: s_run = (s_alarm == ALARM_NONE) ? 1 : 0; break; /* 有报警时拒绝启动 */
-    case 4: s_run = 0; break;
-    case 5: s_run = 0; s_alarm = ALARM_NONE; break;
+    case 3: /* 启动：有报警时拒绝；run=1 时开启 PWM 输出 */
+        if (s_alarm == ALARM_NONE)
+        {
+            s_run = 1;
+            pwm_enable(1);
+        }
+        break;
+    case 4: s_run = 0; pwm_enable(0); break;
+    case 5: s_run = 0; s_alarm = ALARM_NONE; pwm_enable(0); break;
     case 6: s_count = 0; break;
     case 7: /* 参数保存（app 层通过钩子注入）*/
         if (s_params_hooks && s_params_hooks->do_save &&

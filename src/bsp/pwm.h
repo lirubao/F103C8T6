@@ -23,6 +23,11 @@ typedef enum
 /* 启动两个 PWM 通道（必须在 MX_TIM4_Init() 之后调用） */
 void pwm_start(void);
 
+/* 总闸：enable=1 开输出，enable=0 停输出（定时器停止计数）
+ * 占空比设置独立，停再开会恢复上次设置的值 */
+void pwm_enable(uint8_t enable);
+uint8_t pwm_is_on(void);
+
 /* 设置占空比，duty 取值 0~1000 (‰)；超出自动钳制 */
 void pwm_set(pwm_ch_t ch, uint16_t duty);
 
