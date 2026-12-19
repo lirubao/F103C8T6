@@ -26,6 +26,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "modbus.h"
+#include "params.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -95,6 +96,7 @@ void MX_FREERTOS_Init(void) {
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
+  params_init(); /* 加载参数 + 注册 Modbus 钩子（必须先于 modbus_init）*/
   modbus_init(); /* Modbus RTU 从站：USART2 + 独立任务 */
   /* USER CODE END RTOS_THREADS */
 

@@ -32,7 +32,6 @@
 #include "board.h"
 #include "buzzer.h"
 #include "crc16.h"
-#include "params.h"
 #include "modbus.h"
 
 #define MB_BUF_SIZE     64   /* 帧缓冲，满足常规 HMI 读写 */
@@ -57,6 +56,8 @@
 /* 报警码 */
 #define ALARM_NONE      0
 #define ALARM_SAVE_FAIL 3
+
+static const mb_params_hooks_t *s_params_hooks; /* app/params 层注入 */
 
 static uint8_t  s_rx_buf[MB_BUF_SIZE];
 static volatile uint16_t s_rx_len;
@@ -83,7 +84,8 @@ static uint16_t status_word(void)
     if (s_run)                                  st |= ST_RUN;
     if (s_alarm == ALARM_NONE && !s_run)        st |= ST_READY;
     if (s_alarm != ALARM_NONE)                  st |= ST_ALARM;
-    if (g_params_dirty)                         st |= ST_DIRTY;
+    if (s_params_hooks && s_params_hooks->is_dirty && s_params_hooks->is_dirty())
+                                                st |= ST_DIRTY;
     return st;
 }
 
@@ -96,8 +98,14 @@ static void coil_command(uint16_t addr)
     case 4: s_run = 0; break;
     case 5: s_run = 0; s_alarm = ALARM_NONE; break;
     case 6: s_count = 0; break;
-    case 7: if (params_save() != 0) s_alarm = ALARM_SAVE_FAIL; break;
-    case 8: params_restore_default(); break;
+    case 7: /* 参数保存（app 层通过钩子注入）*/
+        if (s_params_hooks && s_params_hooks->do_save &&
+            s_params_hooks->do_save() != 0) s_alarm = ALARM_SAVE_FAIL;
+        break;
+    case 8: /* 恢复默认（app 层实现）*/
+        if (s_params_hooks && s_params_hooks->do_restore_default)
+            s_params_hooks->do_restore_default();
+        break;
     default: break;
     }
 }
@@ -141,12 +149,15 @@ static uint8_t di_read(uint16_t addr)
     }
 }
 
-/* params_t 全为 uint16 且无填充，可按寄存器顺序直接寻址 */
-#define PARAM_REG(n) (((uint16_t *)&g_params)[(n)])
-
+/* 参数寄存器 0~6 通过 app 层注入的钩子读写 */
 static uint16_t reg_read(uint16_t addr)
 {
-    if (addr < MB_REG_WR_NUM) return PARAM_REG(addr);
+    if (addr < MB_REG_WR_NUM)
+    {
+        if (s_params_hooks && s_params_hooks->param_read)
+            return s_params_hooks->param_read(addr);
+        return 0;
+    }
 
     switch (addr)
     {
@@ -159,15 +170,12 @@ static uint16_t reg_read(uint16_t addr)
     }
 }
 
-/* 返回 0 = 写入成功；1 = 地址只读 */
+/* 返回 0 = 写入成功；1 = 地址只读或钩子未注册 */
 static uint8_t reg_write(uint16_t addr, uint16_t value)
 {
     if (addr >= MB_REG_WR_NUM) return 1;
-
-    PARAM_REG(addr) = value;
-    params_clamp();
-    g_params_dirty = 1;
-    return 0;
+    if (!s_params_hooks || !s_params_hooks->param_write) return 1;
+    return s_params_hooks->param_write(addr, value);
 }
 
 static void mb_reply(uint8_t *frame, uint16_t len)
@@ -372,10 +380,14 @@ static const osThreadAttr_t s_modbus_task_attr = {
     .priority   = (osPriority_t)osPriorityAboveNormal,
 };
 
+void modbus_register_params(const mb_params_hooks_t *h)
+{
+    s_params_hooks = h;
+}
+
 void modbus_init(void)
 {
     memset(s_coils, 0, sizeof(s_coils));
-    params_load();
 
     /* 中断优先级必须 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY(5)，否则会破坏 RTOS 临界区 */
     HAL_NVIC_SetPriority(USART2_IRQn, 5, 0);

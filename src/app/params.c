@@ -5,6 +5,7 @@
 #include <string.h>
 #include "stm32f1xx_hal.h"
 #include "crc16.h"
+#include "modbus.h"
 #include "params.h"
 
 #define PARAMS_FLASH_ADDR 0x0800FC00U /* 64 KB 芯片的最后一页（1 KB）*/
@@ -103,4 +104,42 @@ uint8_t params_save(void)
     HAL_FLASH_Lock();
     g_params_dirty = 0;
     return 0;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+ * modbus 协议层钩子：让 mid/modbus 不直接依赖 app/params 的任何符号
+ * 字段顺序严格对齐 Modbus 参数区 0~6
+ * ═══════════════════════════════════════════════════════════════════ */
+
+static uint8_t  hk_is_dirty(void)            { return g_params_dirty; }
+static uint8_t  hk_do_save(void)             { return params_save(); }
+static void     hk_restore_default(void)     { params_restore_default(); }
+
+static uint16_t hk_param_read(uint16_t addr)
+{
+    /* params_t 全为 uint16 无填充，7 个字段顺序与寄存器 0~6 一致 */
+    return ((uint16_t *)&g_params)[addr];
+}
+
+static uint8_t hk_param_write(uint16_t addr, uint16_t val)
+{
+    if (addr >= 7) return 1;
+    ((uint16_t *)&g_params)[addr] = val;
+    params_clamp();
+    g_params_dirty = 1;
+    return 0;
+}
+
+static const mb_params_hooks_t s_hooks = {
+    .is_dirty           = hk_is_dirty,
+    .do_save            = hk_do_save,
+    .do_restore_default = hk_restore_default,
+    .param_read         = hk_param_read,
+    .param_write        = hk_param_write,
+};
+
+void params_init(void)
+{
+    params_load();
+    modbus_register_params(&s_hooks);
 }

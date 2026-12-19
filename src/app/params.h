@@ -25,6 +25,7 @@ typedef struct
 extern params_t g_params;      /* 运行副本，Modbus 直接读写该结构 */
 extern uint8_t  g_params_dirty; /* 1 = 已修改但未保存到 Flash */
 
+void    params_init(void);            /* 总入口：加载 + 向 Modbus 注册钩子 */
 void    params_load(void);            /* 上电加载；校验失败则取默认值 */
 uint8_t params_save(void);            /* 0 = 保存成功，1 = 失败 */
 void    params_restore_default(void); /* 恢复出厂默认（仅 RAM，需再保存） */
