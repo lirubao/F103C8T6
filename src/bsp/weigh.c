@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file  weigh.c
  * @brief CS5551 称重 ADC：SPI 命令帧 + 连续转换读取 + 滤波 + 零点/比例换算
  *
@@ -36,6 +36,15 @@ static uint8_t s_filled;
 static int32_t s_sum;
 static int32_t s_last_raw;
 static uint32_t s_last_frame; /* 最近一帧 32 位数据，供诊断 */
+uint8_t g_weigh_raw[5];       /* 诊断用：最近一次 SPI 读到的 5 个原始字节 */
+uint8_t g_weigh_hist[16][5];  /* 诊断用：最近 16 帧原始字节（环形） */
+uint8_t g_weigh_hist_idx;     /* 环形缓冲写入位置 */
+uint32_t g_weigh_chk[8];      /* 诊断用：初始化后回读的寄存器值 */
+uint8_t  g_weigh_tx_ret;      /* 诊断用：最近一次 HAL_SPI_Transmit 返回码 */
+uint8_t  g_weigh_rx_ret;      /* 诊断用：最近一次 HAL_SPI_Receive 返回码 */
+uint16_t g_weigh_err;         /* 诊断用：SPI 调用失败累计次数 */
+uint8_t  g_weigh_txbuf[5];    /* 诊断用：最近一次写帧实际发送的 5 个字节 */
+uint8_t  g_weigh_stage;       /* 诊断用：初始化推进到的步骤号 */
 
 /* bit7~bit1 中 1 的个数为奇数时返回 1（协议规定的 PC 位）*/
 static uint8_t cmd_parity(uint8_t v)
@@ -53,9 +62,19 @@ static uint8_t reg_cmd(uint8_t addr, uint8_t read)
     return (uint8_t)(b | cmd_parity(b));
 }
 
+/* 统一收发：清 OVR 后再调用 HAL，并记录返回码便于 SWD 诊断 */
 static void spi_tx(const uint8_t *buf, uint16_t len)
 {
-    HAL_SPI_Transmit(&hspi2, (uint8_t *)buf, len, 20);
+    __HAL_SPI_CLEAR_OVRFLAG(&hspi2);
+    g_weigh_tx_ret = (uint8_t)HAL_SPI_Transmit(&hspi2, (uint8_t *)buf, len, 20);
+    if (g_weigh_tx_ret != HAL_OK) g_weigh_err++;
+}
+
+static void spi_rx(uint8_t *buf, uint16_t len)
+{
+    __HAL_SPI_CLEAR_OVRFLAG(&hspi2);
+    g_weigh_rx_ret = (uint8_t)HAL_SPI_Receive(&hspi2, buf, len, 20);
+    if (g_weigh_rx_ret != HAL_OK) g_weigh_err++;
 }
 
 /* SPI 界面复位：0x00 0xA5 0xFF 0x5A 序列 */
@@ -75,6 +94,7 @@ static void reg_write(uint8_t addr, uint32_t value)
                       (uint8_t)(value >> 8),  (uint8_t)value};
 
     HAL_GPIO_WritePin(BOARD_ADC_PORT, BOARD_ADC_CS_PIN, GPIO_PIN_RESET);
+    for (uint8_t i = 0; i < 5; i++) g_weigh_txbuf[i] = buf[i]; /* 诊断：记录发送内容 */
     spi_tx(buf, 5);
     HAL_GPIO_WritePin(BOARD_ADC_PORT, BOARD_ADC_CS_PIN, GPIO_PIN_SET);
 }
@@ -86,26 +106,53 @@ uint32_t weigh_reg_read(uint8_t addr)
 
     HAL_GPIO_WritePin(BOARD_ADC_PORT, BOARD_ADC_CS_PIN, GPIO_PIN_RESET);
     spi_tx(&cmd, 1);
-    HAL_SPI_Receive(&hspi2, rx, 4, 20);
+    spi_rx(rx, 4);
     HAL_GPIO_WritePin(BOARD_ADC_PORT, BOARD_ADC_CS_PIN, GPIO_PIN_SET);
 
     return ((uint32_t)rx[0] << 24) | ((uint32_t)rx[1] << 16) | ((uint32_t)rx[2] << 8) | rx[3];
 }
 
-/* 读一帧：首字节为 8 个转换时钟（SDI 送 0x00），随后 4 字节为 32 位结果 */
+/* 读一帧：rx[0] 为 8 个转换时钟（此时 SDO 尚未输出数据，读到 0），
+ * rx[1..4] 为 32 位转换结果。手册 5.6 CONV_DATA：bit[31:1] 为 31 位有符号
+ * 补码，bit[0] 为本次转换的信号通道号，故取值时需算术右移 1 位 */
 static int32_t cs5551_read_frame(void)
 {
     uint8_t rx[5] = {0};
 
-    HAL_SPI_Receive(&hspi2, rx, 5, 20); /* CS 在连续转换期间保持低 */
+    spi_rx(rx, 5); /* CS 在连续转换期间保持低 */
 
-    s_last_frame = ((uint32_t)rx[1] << 24) | ((uint32_t)rx[2] << 16) |
-                   ((uint32_t)rx[3] << 8)  | rx[4];
+    for (uint8_t i = 0; i < 5; i++) g_weigh_raw[i] = rx[i];
 
-    /* bit0 = 通道号，bit31:1 为 31 位有符号补码（算术右移保留符号）*/
-    return (int32_t)s_last_frame >> 1;
+    /* 诊断：把原始字节存入环形缓冲，供 SWD 一次性读取观察对齐/稳定性 */
+    for (uint8_t i = 0; i < 5; i++) g_weigh_hist[g_weigh_hist_idx][i] = rx[i];
+    g_weigh_hist_idx = (uint8_t)((g_weigh_hist_idx + 1) & 0x0F);
+
+    uint32_t word = ((uint32_t)rx[1] << 24) | ((uint32_t)rx[2] << 16) |
+                    ((uint32_t)rx[3] << 8) | (uint32_t)rx[4];
+
+    s_last_frame = word;
+    return (int32_t)word >> 1; /* 算术右移丢弃 bit0 通道位，保留符号 */
 }
 
+/* 初始化阶段的延时：weigh_init() 在调度器启动前执行，此时 HAL_Delay() 依赖的
+ * SysTick 可能尚未运行会死等，故改用 DWT 周期计数器做忙等（72 MHz 不依赖中断）*/
+static void weigh_delay_ms(uint32_t ms)
+{
+    if ((DWT->CTRL & DWT_CTRL_CYCCNTENA_Msk) == 0U)
+    {
+        CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+        DWT->CYCCNT = 0U;
+        DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    }
+
+    uint32_t cycles = ms * (SystemCoreClock / 1000U);
+    uint32_t start  = DWT->CYCCNT;
+
+    while ((DWT->CYCCNT - start) < cycles) { }
+}
+
+/* 注意：weigh_init() 由 head_init() 在调度器启动前调用，此时 osDelay() 不会真正
+ * 延时，延时统一走 weigh_delay_ms() */
 void weigh_init(const weigh_cal_t *cal)
 {
     HAL_GPIO_WritePin(BOARD_ADC_PORT, BOARD_ADC_CS_PIN, GPIO_PIN_SET);
@@ -123,19 +170,62 @@ void weigh_init(const weigh_cal_t *cal)
         s_ready = 1;
     }
 
-    /* 上电配置：SPI 复位 → 系统复位 → 转换设置 → 连续转换 */
+    /* 上电配置：SPI 复位 → 系统复位 → 系统寄存器 → 转换设置 → 连续转换 */
     spi_reset();
+    g_weigh_stage = 1;
+    /* 诊断：写入前读 GAIN_CH0 默认值（应为 0x02000000），用于判断读通路是否正常 */
+    g_weigh_chk[0] = weigh_reg_read(1);
+    g_weigh_stage = 2;
+
     reg_write(6, 0x80000000U);  /* SYS_CONF0.RS_SYS 系统复位 */
-    osDelay(20);                /* 手册：复位位 10 ms 后自动清 0 */
+    g_weigh_stage = 3;
+    /* 复位期间芯片不响应 SPI（读回恒为 0），不能用读回判断复位是否完成，
+     * 必须固定等待 ≥10 ms，否则后续所有配置写入都会被丢弃 */
+    weigh_delay_ms(20);
+    g_weigh_stage = 4;
+
+    /* SYS_CONF1：上电默认 ADCPDN=0（ADC 关闭），必须置 1 才有转换结果。
+     * 0x00010210 = ADCPDN(D16) | ADITA=10(D9:8) | CKMODE0(D4)，为手册 11.2 推荐值 */
+    reg_write(7, 0x00010210U);
+    g_weigh_stage = 5;
+    /* SYS_CONF2：DR≤400 Hz 时 DMODE 建议配置为 10（D17:16）*/
+    reg_write(8, 0x00020000U);
+    g_weigh_stage = 6;
+    weigh_delay_ms(10);         /* 等模拟前端稳定后再启动转换 */
+    g_weigh_stage = 7;
 
     reg_write(4, ((uint32_t)WEIGH_DR_CODE << 4) | WEIGH_GA_CODE); /* CONV_CONF0 */
-    reg_write(0, 0);            /* OS_CH0 偏移清零 */
-    reg_write(1, 0);            /* GAIN_CH0 增益清零 */
+    reg_write(0, 0x00000000U);  /* OS_CH0：偏移校准=0（默认值）*/
+    /* GAIN_CH0 默认 0x02000000 表示 Gain=1.00；写 0 会把增益乘成 0，
+     * 导致输出恒为 0，切勿写 0 */
+    reg_write(1, 0x02000000U);  /* GAIN_CH0：增益校准=1.00（默认值）*/
+    g_weigh_stage = 8;
+
+    /* 诊断：写完回读，确认写命令是否被芯片接受
+     * chk[0]=写前 GAIN 默认值  chk[1]=SYS_CONF0  chk[2]=SYS_CONF1
+     * chk[3]=SYS_CONF2         chk[4]=写后 GAIN
+     * 连续转换期间 CS 不能翻转，故必须在启动转换前读 */
+    g_weigh_chk[1] = weigh_reg_read(6);
+    g_weigh_chk[2] = weigh_reg_read(7);
+    g_weigh_chk[3] = weigh_reg_read(8);
+    g_weigh_chk[4] = weigh_reg_read(1);
+    g_weigh_stage = 9;
+
+    /* 诊断：往不影响转换的 D_TARG(0x9) 写一个已知值并回读，
+     * 用于判断写通路是"数据字节丢失"还是"位错位" */
+    g_weigh_chk[5] = weigh_reg_read(9);          /* 默认应为 0x3FFFFFFF */
+    reg_write(9, 0x12345678U);
+    g_weigh_chk[6] = weigh_reg_read(9);          /* 正常应为 0x12345678 */
+    g_weigh_stage = 10;
 
     /* 启动连续转换后 CS 保持低，直到下次复位 */
     HAL_GPIO_WritePin(BOARD_ADC_PORT, BOARD_ADC_CS_PIN, GPIO_PIN_RESET);
     uint8_t cmd = CMD_CONV_CONT;
     spi_tx(&cmd, 1);
+    g_weigh_stage = 11;
+
+    weigh_delay_ms(20); /* 等第一次转换完成，避免首个采样读到 SDO 高阻 */
+    g_weigh_stage = 12;
 }
 
 int32_t weigh_read_raw(void)
