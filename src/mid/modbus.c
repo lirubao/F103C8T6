@@ -47,6 +47,7 @@
 #define MB_REG_NUM      24
 #define MB_REG_WR_NUM   13   /* 4x 中可写的参数区 0~12（PARAM_REG_NUM）*/
 #define MB_REG_CAL_REF  13   /* 标定砝码重量（0.1g），配合命令线圈 11 */
+#define MB_REG_WR_LAST  MB_REG_CAL_REF /* 0~13 可写，14 起为只读/保留 */
 #define MB_REG_STATUS   16   /* 状态字 */
 #define MB_REG_WEIGHT   17   /* 当前重量 */
 #define MB_REG_COUNT    18   /* 累计包数 */
@@ -280,7 +281,8 @@ static void mb_write_regs(const uint8_t *req, uint16_t len, uint8_t *rsp, uint16
         mb_exception(req, 0x03); /* 非法数据值 */
         return;
     }
-    if ((start + count) > MB_REG_WR_NUM)
+    /* 0~13 可写；14 起为只读或保留，越界报异常 02 */
+    if (start > MB_REG_WR_LAST || (uint32_t)start + count > (uint32_t)MB_REG_WR_LAST + 1)
     {
         mb_exception(req, 0x02); /* 含只读或越界地址 */
         return;
@@ -349,7 +351,7 @@ static void mb_handle(const uint8_t *req, uint16_t len)
         break;
 
     case 0x06: /* 写单个保持寄存器 */
-        if (start >= MB_REG_WR_NUM)
+        if (start > MB_REG_WR_LAST)
         {
             mb_exception(req, 0x02);
             return;
