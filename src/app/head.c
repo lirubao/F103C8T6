@@ -12,12 +12,15 @@
 #include "cmsis_os.h"
 #include "board.h"
 #include "buzzer.h"
+#include "dip.h"
 #include "gate.h"
 #include "head.h"
 #include "modbus.h"
+#include "opto.h"
 #include "params.h"
 #include "pwm.h"
 #include "step.h"
+#include "wdg.h"
 #include "weigh.h"
 
 #define HEAD_TICK_MS      10    /* 状态机节拍 */
@@ -229,6 +232,11 @@ static void head_task(void *argument)
         s_weight = weigh_grams();
         modbus_weight_set((uint16_t)s_weight);
         modbus_dbg_set(weigh_dbg_word(0), weigh_dbg_word(1));
+
+        /* 拨码与光耦消抖：都按 10ms 节拍采样，连续多次一致才认账 */
+        dip_poll();
+        opto_poll();
+        wdg_feed();     /* 看门狗未启用时为空操作 */
 
         head_process();
         osDelay(HEAD_TICK_MS);

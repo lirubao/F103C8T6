@@ -70,4 +70,10 @@ void modbus_dbg_set(uint16_t word0, uint16_t word1);
 /* 必须在 osKernelInitialize() 之后调用（启动接收中断 + 创建 Modbus 任务） */
 void modbus_init(void);
 
+/**
+ * @brief 设置从站地址（多板系统由拨码决定，板号 = addr + 1）
+ * @param addr 1~247；传 0 或超出范围则忽略
+ */
+void modbus_set_addr(uint8_t addr);
+
 #endif /* __MODBUS_H */

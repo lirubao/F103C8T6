@@ -80,6 +80,7 @@ static uint16_t s_alarm = ALARM_NONE; /* 报警码 */
 static uint16_t s_weight;             /* 当前重量，由 app 层周期更新 */
 static uint16_t s_cal_ref;            /* 标定砝码重量（0.1g）*/
 static uint16_t s_dbg[2];             /* 诊断：最近一帧原始字节 */
+static uint8_t  s_slave_addr = MODBUS_SLAVE_ADDR; /* 运行时可配（由拨码决定）*/
 
 /* ── 门控：TC118S 反相驱动，INA 低 + INB 高 = 动作，双高 = 刹车/关闭 ── */
 static void door_write(uint16_t ina_pin, uint16_t inb_pin, uint8_t on)
@@ -297,10 +298,15 @@ static void mb_write_regs(const uint8_t *req, uint16_t len, uint8_t *rsp, uint16
     *rsp_len = 6;
 }
 
+void modbus_set_addr(uint8_t addr)
+{
+    if (addr >= 1 && addr <= 247) s_slave_addr = addr;
+}
+
 static void mb_handle(const uint8_t *req, uint16_t len)
 {
     if (len < 8) return;                              /* 最短帧：地址+功能+4字段+CRC */
-    if (req[0] != MODBUS_SLAVE_ADDR) return;          /* 非本站 */
+    if (req[0] != s_slave_addr) return;               /* 非本站 */
     if (crc16_modbus(req, (uint16_t)(len - 2)) !=
         (uint16_t)(req[len - 2] | (req[len - 1] << 8))) return; /* CRC 错，丢弃 */
 
@@ -360,6 +366,33 @@ static void mb_handle(const uint8_t *req, uint16_t len)
         memcpy(rsp, req, 6);
         rsp_len = 6;
         break;
+
+    case 0x0F: /* 写多个线圈 */
+    {
+        uint16_t count = arg;
+        uint8_t  bytes = req[6];
+
+        if (count == 0 || count > 8 ||
+            bytes != (uint8_t)((count + 7U) / 8U) || len < (uint16_t)(9U + bytes))
+        {
+            mb_exception(req, 0x03); /* 非法数据值 */
+            return;
+        }
+        if (start >= MB_COIL_NUM || (uint32_t)start + count > MB_COIL_NUM)
+        {
+            mb_exception(req, 0x02); /* 越界 */
+            return;
+        }
+        for (uint16_t i = 0; i < count; i++)
+        {
+            /* 位按 LSB 优先打包：第 i 位在 req[7 + i/8] 的 (i%8) 位 */
+            uint8_t bit = (uint8_t)((req[7 + i / 8] >> (i % 8)) & 1U);
+            coil_write((uint16_t)(start + i), bit);
+        }
+        memcpy(rsp, req, 6);
+        rsp_len = 6;
+        break;
+    }
 
     case 0x10: /* 写多个保持寄存器 */
         mb_write_regs(req, len, rsp, &rsp_len);

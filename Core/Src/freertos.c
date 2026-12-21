@@ -28,6 +28,9 @@
 #include "head.h"
 #include "modbus.h"
 #include "params.h"
+#include "dip.h"
+#include "opto.h"
+#include "wdg.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -98,7 +101,11 @@ void MX_FREERTOS_Init(void) {
 
   /* USER CODE BEGIN RTOS_THREADS */
   params_init(); /* 加载参数 + 注册 Modbus 参数钩子（必须先于 modbus_init）*/
+  dip_init();    /* 拨码：关 JTAG 保留 SWD，读主/从、开/关、4 位地址 */
+  opto_init();   /* 光耦 SN1/SN2（PC13/PC14）*/
+  wdg_init();    /* 独立看门狗（WDG_ENABLE 为 0 时为空操作）*/
   modbus_init(); /* Modbus RTU 从站：USART2 + 独立任务 */
+  modbus_set_addr((uint8_t)(dip_addr() + 1U)); /* 板号 1~16 即从站地址 */
   head_init();   /* 称头分装状态机：门/步进 + 任务（注册动作钩子）*/
   /* USER CODE END RTOS_THREADS */
 
