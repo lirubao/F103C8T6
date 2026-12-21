@@ -44,7 +44,7 @@
 #define MB_COIL_NUM     12
 #define MB_COIL_CMD     3    /* 3 号及之后为命令型线圈（执行后自动归零）*/
 #define MB_DI_NUM       8
-#define MB_REG_NUM      24
+#define MB_REG_NUM      28
 #define MB_REG_WR_NUM   13   /* 4x 中可写的参数区 0~12（PARAM_REG_NUM）*/
 #define MB_REG_CAL_REF  13   /* 标定砝码重量（0.1g），配合命令线圈 11 */
 #define MB_REG_WR_LAST  MB_REG_CAL_REF /* 0~13 可写，14 起为只读/保留 */
@@ -55,6 +55,10 @@
 #define MB_REG_VERSION  20   /* 固件版本 */
 #define MB_REG_DBG0     21   /* 诊断：原始帧 byte0/1 */
 #define MB_REG_DBG1     22   /* 诊断：原始帧 byte2/3 */
+#define MB_REG_ADC0     24   /* 反馈电压 mV：振门 */
+#define MB_REG_ADC1     25   /* 反馈电压 mV：抖门 */
+#define MB_REG_ADC2     26   /* 反馈电压 mV：副振 */
+#define MB_REG_ADC3     27   /* 反馈电压 mV：主振 */
 #define MB_FW_VERSION   0x0101
 
 /* 状态字位定义见 modbus.h（ST_*），
@@ -81,6 +85,7 @@ static uint16_t s_weight;             /* 当前重量，由 app 层周期更新 
 static uint16_t s_cal_ref;            /* 标定砝码重量（0.1g）*/
 static uint16_t s_dbg[2];             /* 诊断：最近一帧原始字节 */
 static uint8_t  s_slave_addr = MODBUS_SLAVE_ADDR; /* 运行时可配（由拨码决定）*/
+static uint16_t s_adc[4];              /* 反馈电压 mV：振门/抖门/副振/主振 */
 
 /* ── 门控：TC118S 反相驱动，INA 低 + INB 高 = 动作，双高 = 刹车/关闭 ── */
 static void door_write(uint16_t ina_pin, uint16_t inb_pin, uint8_t on)
@@ -207,6 +212,10 @@ static uint16_t reg_read(uint16_t addr)
     case MB_REG_VERSION: return MB_FW_VERSION;
     case MB_REG_DBG0:    return s_dbg[0];
     case MB_REG_DBG1:    return s_dbg[1];
+    case MB_REG_ADC0:    return s_adc[0];
+    case MB_REG_ADC1:    return s_adc[1];
+    case MB_REG_ADC2:    return s_adc[2];
+    case MB_REG_ADC3:    return s_adc[3];
     default: return 0; /* 预留区 */
     }
 }
@@ -301,6 +310,15 @@ static void mb_write_regs(const uint8_t *req, uint16_t len, uint8_t *rsp, uint16
 void modbus_set_addr(uint8_t addr)
 {
     if (addr >= 1 && addr <= 247) s_slave_addr = addr;
+}
+
+void modbus_adc_set(uint16_t gate_main, uint16_t gate_sub,
+                    uint16_t vib_sub, uint16_t vib_main)
+{
+    s_adc[0] = gate_main;
+    s_adc[1] = gate_sub;
+    s_adc[2] = vib_sub;
+    s_adc[3] = vib_main;
 }
 
 static void mb_handle(const uint8_t *req, uint16_t len)

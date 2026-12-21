@@ -76,4 +76,11 @@ void modbus_init(void);
  */
 void modbus_set_addr(uint8_t addr);
 
+/**
+ * @brief 更新反馈电压（4x24~4x27，单位 mV）
+ * 由 app 层周期调用；顺序固定为 振门/抖门/副振/主振
+ */
+void modbus_adc_set(uint16_t gate_main, uint16_t gate_sub,
+                    uint16_t vib_sub, uint16_t vib_main);
+
 #endif /* __MODBUS_H */

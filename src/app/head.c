@@ -10,6 +10,7 @@
  *   “当前重量 ≥ 目标 − 减速重量”/“≥ 目标”的重量判定，其余流程不变。
  */
 #include "cmsis_os.h"
+#include "adc_fb.h"
 #include "board.h"
 #include "buzzer.h"
 #include "dip.h"
@@ -236,6 +237,12 @@ static void head_task(void *argument)
         /* 拨码与光耦消抖：都按 10ms 节拍采样，连续多次一致才认账 */
         dip_poll();
         opto_poll();
+
+        /* 反馈电压：门与振动的实际驱动状态，供断线/堵转判断 */
+        adc_fb_poll();
+        modbus_adc_set(adc_fb_mv(ADC_FB_GATE_MAIN), adc_fb_mv(ADC_FB_GATE_SUB),
+                       adc_fb_mv(ADC_FB_VIB_SUB), adc_fb_mv(ADC_FB_VIB_MAIN));
+
         wdg_feed();     /* 看门狗未启用时为空操作 */
 
         head_process();
