@@ -3,6 +3,7 @@
  * @brief 工艺参数的默认值、量程钳制与 Flash 掉电保存
  */
 #include <string.h>
+#include <stddef.h>
 #include "stm32f1xx_hal.h"
 #include "crc16.h"
 #include "modbus.h"
@@ -91,10 +92,10 @@ void params_load(void)
 {
     const params_flash_t *flash = (const params_flash_t *)PARAMS_FLASH_ADDR;
 
-    /* CRC 覆盖 magic + 参数，避免空片（0xFF）被误判为有效 */
+    /* CRC 覆盖 magic + 参数 + 校准（到 crc 字段之前），避免空片（0xFF）被误判为有效 */
     if (flash->magic == PARAMS_MAGIC &&
         flash->crc == crc16_modbus((const uint8_t *)flash,
-                                   (uint16_t)(sizeof(params_flash_t) - sizeof(uint16_t))))
+                                   (uint16_t)offsetof(params_flash_t, crc)))
     {
         g_params = flash->param;
         s_cal    = flash->cal;
@@ -111,15 +112,16 @@ void params_load(void)
 
 uint8_t params_save(void)
 {
-    params_flash_t image;
+    params_flash_t image = {0}; /* 结构体填充字节清零，保证 CRC 覆盖内容确定 */
     FLASH_EraseInitTypeDef erase = {0};
     uint32_t page_error = 0;
 
     image.magic = PARAMS_MAGIC;
     image.param = g_params;
     image.cal   = s_cal;
+    /* 只算到 crc 字段之前，否则会把未定的 crc 字段本身算进去导致加载校验必然失败 */
     image.crc   = crc16_modbus((const uint8_t *)&image,
-                               (uint16_t)(sizeof(params_flash_t) - sizeof(uint16_t)));
+                               (uint16_t)offsetof(params_flash_t, crc));
 
     /* 注意：擦除整页，期间 CPU 取指会暂停约 20~40 ms，属正常现象 */
     HAL_FLASH_Unlock();

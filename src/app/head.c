@@ -50,11 +50,13 @@ static uint8_t    s_run;     /* 自动循环标志 */
 static uint8_t    s_alarm;   /* 本头报警 */
 static uint8_t    s_manual;  /* 手动放料：放完回 IDLE */
 static int16_t    s_weight;  /* 当前重量 0.1 g */
+static int16_t    s_base;    /* 本周期起始重量（增量称重基准），抵消周期内零漂/蠕变 */
 
-/* 重量是否达到 goal（称重未标定时恒不成立，走时长降级）*/
+/* 重量增量是否达到 goal（相对本周期起始基准；未标定时恒不成立，走时长降级）*/
 static uint8_t head_reached(int16_t goal)
 {
-    return (weigh_ready() && s_weight >= goal) ? 1 : 0;
+    int32_t delta = (int32_t)s_weight - (int32_t)s_base;
+    return (weigh_ready() && delta >= goal) ? 1 : 0;
 }
 
 /* 目标减量阈值，负数按 0 处理 */
@@ -75,9 +77,10 @@ static uint32_t head_elapsed(void)
     return osKernelGetTickCount() - s_t0;
 }
 
-/* 进入加料阶段：开振动并设定振幅 */
+/* 进入加料阶段：开振动并设定振幅；每周期快加起点锁存基准重量 */
 static void head_feed(uint16_t duty, hd_state_t st)
 {
+    if (st == HD_FEED_FAST) s_base = s_weight;
     pwm_set(PWM_MAIN, duty);
     pwm_set(PWM_SUB,  g_params.pwm_sub);
     pwm_enable(1);
@@ -230,8 +233,15 @@ static void head_task(void *argument)
     {
         /* 采样一次重量并同步给 Modbus（寄存器 4x17，按 16 位有符号解析）*/
         (void)weigh_read_raw();
+        if (weigh_apply_done())
+        {
+            /* 去皮/标定的多点平均已执行完成：把新校准值立即落盘 */
+            weigh_cal_t cal;
+            weigh_get_cal(&cal);
+            params_cal_update(&cal);
+        }
         s_weight = weigh_grams();
-        modbus_weight_set((uint16_t)s_weight);
+        modbus_weight_set((uint16_t)weigh_grams_stable()); /* HMI 显示用慢滤波值 */
         modbus_dbg_set(weigh_dbg_word(0), weigh_dbg_word(1));
 
         /* 拨码与光耦消抖：都按 10ms 节拍采样，连续多次一致才认账 */
@@ -246,29 +256,23 @@ static void head_task(void *argument)
         wdg_feed();     /* 看门狗未启用时为空操作 */
 
         head_process();
+        /* 仅空载待机时允许自动跟踪零点，加料/放料过程中关闭 */
+        weigh_zero_track_set((s_state == HD_IDLE) ? 1 : 0);
         osDelay(HEAD_TICK_MS);
     }
 }
 
-/* 去皮：当前读数作零点，随即落盘 */
+/* 去皮：请求多点平均后更新零点；完成事件在 head_task 中统一落盘 */
 static void head_tare(void)
 {
-    weigh_cal_t cal;
-
     weigh_tare();
-    weigh_get_cal(&cal);
-    params_cal_update(&cal);
 }
 
-/* 标定：秤上放 ref_g01（0.1g）砝码后调用 */
+/* 标定：秤上放 ref_g01（0.1g）砝码后调用；完成事件在 head_task 中统一落盘 */
 static void head_calibrate(uint16_t ref_g01)
 {
-    weigh_cal_t cal;
-
     if (ref_g01 == 0) return;
     weigh_calibrate(ref_g01);
-    weigh_get_cal(&cal);
-    params_cal_update(&cal);
 }
 
 static const osThreadAttr_t s_head_task_attr = {

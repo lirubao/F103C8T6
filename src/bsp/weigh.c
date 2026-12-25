@@ -20,22 +20,55 @@
 #include "weigh.h"
 
 /* ── 工艺配置 ─────────────────────────────────────────────── */
-#define WEIGH_DR_CODE   0x8 /* 码率 200 Hz（0x8=200Hz，0x9=100，0xA=50，0xC=12.5，0xD=6.25）*/
+#define WEIGH_DR_CODE   0xA /* 码率 50 Hz（0x8=200Hz，0x9=100，0xA=50，0xC=12.5，0xD=6.25）*/
 #define WEIGH_GA_CODE   0x1 /* 增益 ×128（0=×64, 1=×128, 6=×1, 4=×4, 5=×8, 7=×2）*/
-#define WEIGH_FILTER_N  8   /* 滑动平均点数 */
+#define WEIGH_FILTER_N  16  /* 控制用快滤波：50 Hz 有效帧 → 320 ms 窗口 */
+#define WEIGH_SLOW_N    64  /* 显示用慢滤波：50 Hz 有效帧 → 1.28 s 窗口，进一步压低抖动 */
+#define WEIGH_SLOW_JUMP 50000 /* 慢滤波突变阈值（原始码，约 3.8 g）：大跳变时立即跟随 */
+#define WEIGH_AVG_N     64  /* 去皮/标定的采样次数：约 1.28 s 平均，提高标定精度 */
+#define WEIGH_AVG_SKIP  50  /* 请求后先丢弃的帧数（约 1 s）：避开装卸振荡与滤波过渡 */
+#define WEIGH_AVG_TRIM  8   /* 排序后两端各丢弃的帧数：剔除异常尖峰与瞬时抖动 */
+/* 空载自动跟踪零点：读数长期贴近零点时缓慢修正零点，抵消温漂/卸载迟滞 */
+#define WEIGH_TRACK_BAND_G01 10   /* 进入跟踪的容差：±1.0 g（0.1 g 单位）*/
+#define WEIGH_TRACK_HOLD_N   150  /* 连续落在容差带内的有效帧数（50 Hz → 3 s）*/
+#define WEIGH_TRACK_DIV      64   /* 每帧修正误差的 1/64，平滑逼近 */
+#define WEIGH_TRACK_RATE     1000 /* 每帧最大修正 1/1000 g（50 Hz → 0.05 g/s）*/
+/* 未标定时的临时比例：按 1000 码/g 估算，仅让 HMI 在标定前也能看到读数变化 */
+#define WEIGH_DEFAULT_SCALE_Q8 (1000LL * 256)
 
 /* 命令帧常量（奇校验已算入）*/
 #define CMD_CONV_CONT   0x82 /* 连续转换，使用 CONV_CONF00 */
 
 static weigh_cal_t s_cal;
 static uint8_t     s_ready;
+static uint8_t     s_zero_valid; /* 零点是否可用（已标定或已取上电临时零点）*/
 
 static int32_t s_buf[WEIGH_FILTER_N];
 static uint8_t s_idx;
 static uint8_t s_filled;
 static int32_t s_sum;
 static int32_t s_last_raw;
+
+/* 显示用慢滤波：长窗口平均，遇大跳变（放/取砝码）直接重置，避免响应迟钝 */
+static int32_t s_slow_buf[WEIGH_SLOW_N];
+static uint8_t s_slow_idx;
+static uint8_t s_slow_filled;
+static int64_t s_slow_sum;
+static int32_t s_slow_raw;
+
 static uint32_t s_last_frame; /* 最近一帧 32 位数据，供诊断 */
+
+/* 空载自动跟踪零点状态 */
+static uint16_t s_track_cnt;    /* 连续落在零点容差带内的有效帧计数 */
+static uint8_t  s_track_enable; /* 是否允许跟踪：仅空载待机时由 app 打开 */
+
+/* 去皮/标定请求：丢弃过渡帧后采样 WEIGH_AVG_N 帧，去极值平均再执行 */
+static uint8_t  s_req;       /* 0=无 1=去皮 2=标定 */
+static uint8_t  s_req_done;  /* 请求已执行完成，等待 app 落盘 */
+static uint16_t s_req_ref;   /* 标定砝码重量，0.1 g */
+static int32_t  s_req_buf[WEIGH_AVG_N]; /* 采样缓存，用于排序去极值 */
+static uint8_t  s_req_skip;  /* 请求后剩余丢弃帧数 */
+static uint8_t  s_req_cnt;
 uint8_t g_weigh_raw[5];       /* 诊断用：最近一次 SPI 读到的 5 个原始字节 */
 uint8_t g_weigh_hist[16][5];  /* 诊断用：最近 16 帧原始字节（环形） */
 uint8_t g_weigh_hist_idx;     /* 环形缓冲写入位置 */
@@ -151,6 +184,94 @@ static void weigh_delay_ms(uint32_t ms)
     while ((DWT->CYCCNT - start) < cycles) { }
 }
 
+/* 空载零点跟踪：仅当慢滤波读数持续贴近零点时，以限速步进修正零点；
+ * 小容差 + 限速保证放上小物体不会被误判为空载而把重量“吃掉” */
+static void zero_track(int32_t slow_raw)
+{
+    /* ±1.0 g 对应的原始码（scale_q8/256 为每克原始码）*/
+    int32_t band = (s_cal.scale_q8 / 256) * WEIGH_TRACK_BAND_G01 / 10;
+    int32_t err  = slow_raw - s_cal.zero;
+
+    if (err > band || err < -band)
+    {
+        s_track_cnt = 0;
+        return;
+    }
+    if (s_track_cnt < WEIGH_TRACK_HOLD_N)
+    {
+        s_track_cnt++;
+        return;
+    }
+
+    int32_t step     = err / WEIGH_TRACK_DIV;
+    int32_t max_step = s_cal.scale_q8 / (256 * WEIGH_TRACK_RATE); /* 每帧限速约 0.001 g */
+    if (max_step < 1) max_step = 1;
+    if (step >  max_step) step =  max_step;
+    if (step < -max_step) step = -max_step;
+    s_cal.zero += step;
+}
+
+/* 插入排序后取中间段平均：剔除两端极值（坏帧尖峰、装卸瞬时抖动） */
+static int32_t trimmed_avg(int32_t *buf, uint8_t n)
+{
+    for (uint8_t i = 1; i < n; i++)
+    {
+        int32_t v = buf[i];
+        uint8_t j = i;
+        while (j > 0 && buf[j - 1] > v)
+        {
+            buf[j] = buf[j - 1];
+            j--;
+        }
+        buf[j] = v;
+    }
+
+    int32_t sum = 0;
+    uint8_t lo = WEIGH_AVG_TRIM;
+    uint8_t hi = (uint8_t)(n - WEIGH_AVG_TRIM);
+    for (uint8_t i = lo; i < hi; i++) sum += buf[i];
+    return sum / (hi - lo);
+}
+
+/* 去皮/标定采样推进：先丢弃请求初期的过渡帧，再采样去极值平均后执行 */
+static void request_process(int32_t raw)
+{
+    if (s_req_skip)
+    {
+        s_req_skip--; /* 丢弃装卸振荡/滤波爬升阶段的帧，避免污染零点与比例 */
+        return;
+    }
+
+    s_req_buf[s_req_cnt++] = raw;
+    if (s_req_cnt < WEIGH_AVG_N) return;
+
+    int32_t avg = trimmed_avg(s_req_buf, WEIGH_AVG_N);
+
+    if (s_req == 1)
+    {
+        s_cal.zero = avg;
+        s_zero_valid = 1;
+        s_req_done = 1;
+    }
+    else
+    {
+        /* 比例 = 每 1.0 g 对应原始码 × 256；s_req_ref 单位 0.1 g，故分子多乘 10 */
+        int32_t span = avg - s_cal.zero;
+        int64_t q8   = ((int64_t)span * 256 * 10) / (int64_t)s_req_ref;
+        if (q8 > 0 && q8 <= 0x7FFFFFFF) /* 方向反了或砝码重量不合理则丢弃 */
+        {
+            s_cal.scale_q8 = (int32_t)q8;
+            s_cal.magic    = WEIGH_CAL_MAGIC;
+            s_ready        = 1;
+            s_req_done     = 1;
+        }
+    }
+    s_req = 0;
+    s_req_skip = 0;
+    s_req_cnt = 0;
+    s_track_cnt = 0; /* 零点/比例刚变化，重新计稳定时间 */
+}
+
 /* 注意：weigh_init() 由 head_init() 在调度器启动前调用，此时 osDelay() 不会真正
  * 延时，延时统一走 weigh_delay_ms() */
 void weigh_init(const weigh_cal_t *cal)
@@ -160,14 +281,27 @@ void weigh_init(const weigh_cal_t *cal)
     s_filled = 0;
     s_sum = 0;
     s_last_raw = 0;
+    s_slow_idx = 0;
+    s_slow_filled = 0;
+    s_slow_sum = 0;
+    s_slow_raw = 0;
     s_last_frame = 0;
+    s_req = 0;
+    s_req_done = 0;
+    s_req_ref = 0;
+    s_req_skip = 0;
+    s_req_cnt = 0;
     s_cal = (weigh_cal_t){0};
     s_ready = 0;
+    s_zero_valid = 0;
+    s_track_cnt = 0;
+    s_track_enable = 0;
 
     if (cal && cal->magic == WEIGH_CAL_MAGIC && cal->scale_q8 != 0)
     {
         s_cal = *cal;
         s_ready = 1;
+        s_zero_valid = 1; /* Flash 中已有零点 */
     }
 
     /* 上电配置：SPI 复位 → 系统复位 → 系统寄存器 → 转换设置 → 连续转换 */
@@ -232,6 +366,10 @@ int32_t weigh_read_raw(void)
 {
     int32_t raw = cs5551_read_frame();
 
+    /* 50 Hz 码率下 20 ms 才出一帧，而任务 10 ms 读一次，转换期间 SDO 为高阻、
+     * 被 R27 下拉读成 0：丢弃无效帧，只把有效转换结果送入滤波与平均 */
+    if (raw == 0) return s_last_raw;
+
     if (s_filled < WEIGH_FILTER_N)
     {
         s_buf[s_idx] = raw;
@@ -246,20 +384,74 @@ int32_t weigh_read_raw(void)
     s_idx = (uint8_t)((s_idx + 1) % WEIGH_FILTER_N);
 
     s_last_raw = s_sum / s_filled;
+
+    /* 显示用慢滤波：放/取砝码的大跳变直接重置窗口立即跟随，稳态下 64 点平均压噪声 */
+    if (s_slow_filled == 0 ||
+        raw - s_slow_raw > WEIGH_SLOW_JUMP || s_slow_raw - raw > WEIGH_SLOW_JUMP)
+    {
+        for (uint8_t i = 0; i < WEIGH_SLOW_N; i++) s_slow_buf[i] = raw;
+        s_slow_sum    = (int64_t)raw * WEIGH_SLOW_N;
+        s_slow_filled = WEIGH_SLOW_N;
+        s_slow_idx    = 0;
+        s_track_cnt   = 0; /* 大跳变后重新计时，避免把装卸瞬间当稳态 */
+    }
+    else if (s_slow_filled < WEIGH_SLOW_N)
+    {
+        s_slow_buf[s_slow_idx] = raw;
+        s_slow_sum += raw;
+        s_slow_filled++;
+        s_slow_idx = (uint8_t)((s_slow_idx + 1) % WEIGH_SLOW_N);
+    }
+    else
+    {
+        s_slow_sum += raw - s_slow_buf[s_slow_idx]; /* 减去被覆盖的旧值 */
+        s_slow_buf[s_slow_idx] = raw;
+        s_slow_idx = (uint8_t)((s_slow_idx + 1) % WEIGH_SLOW_N);
+    }
+    s_slow_raw = (int32_t)(s_slow_sum / s_slow_filled);
+
+    /* 未标定且尚无零点：滤波填满后以上电读数作临时零点，避免显示巨大偏置 */
+    if (!s_zero_valid && s_filled >= WEIGH_FILTER_N)
+    {
+        s_cal.zero = s_last_raw;
+        s_zero_valid = 1;
+    }
+
+    /* 去皮/标定请求：先丢弃过渡帧，再采样去极值平均 */
+    if (s_req) request_process(raw);
+
+    /* 空载自动跟踪零点：已标定、无去皮/标定请求且处于空载待机时生效 */
+    if (s_ready && s_track_enable && !s_req) zero_track(s_slow_raw);
+
     return s_last_raw;
+}
+
+/* 原始码 → 0.1 g；未标定时用临时比例，负值按 0 处理 */
+static int16_t raw_to_g01(int32_t raw)
+{
+    if (s_filled == 0) return 0;
+
+    /* 未标定时用临时比例，让 HMI 标定前也能看到传感器读数变化；
+     * 自动称重是否按重量判断仍由 weigh_ready() 决定 */
+    int32_t scale_q8 = s_ready ? s_cal.scale_q8 : (int32_t)WEIGH_DEFAULT_SCALE_Q8;
+
+    /* (raw - zero) / scale_per_gram × 10 → 0.1 g；Q8 比例，int64 防溢出 */
+    int64_t delta = (int64_t)(raw - s_cal.zero);
+    int64_t g01   = (delta * 10 * 256) / scale_q8;
+
+    if (g01 > 32767) g01 = 32767;
+    if (g01 < 0)     g01 = 0; /* 空载噪声可能算成小幅负值，显示上按 0 处理 */
+    return (int16_t)g01;
 }
 
 int16_t weigh_grams(void)
 {
-    if (!s_ready) return 0;
+    return raw_to_g01(s_last_raw); /* 快滤波：供状态机控制使用 */
+}
 
-    /* (raw - zero) / scale_per_gram × 10 → 0.1 g；Q8 比例，int64 防溢出 */
-    int64_t delta = (int64_t)(s_last_raw - s_cal.zero);
-    int64_t g01   = (delta * 10 * 256) / s_cal.scale_q8;
-
-    if (g01 > 32767)  g01 = 32767;
-    if (g01 < -32768) g01 = -32768;
-    return (int16_t)g01;
+int16_t weigh_grams_stable(void)
+{
+    return raw_to_g01(s_slow_filled ? s_slow_raw : s_last_raw); /* 慢滤波：供 HMI 显示 */
 }
 
 uint8_t weigh_ready(void)
@@ -267,25 +459,38 @@ uint8_t weigh_ready(void)
     return s_ready;
 }
 
+void weigh_zero_track_set(uint8_t enable)
+{
+    if (!enable) s_track_cnt = 0; /* 暂停即清零，恢复后需重新稳定 3 s */
+    s_track_enable = enable ? 1 : 0;
+}
+
 void weigh_tare(void)
 {
-    /* 只更新零点；是否“可换算重量”仍取决于是否已完成标定 */
-    s_cal.zero = s_last_raw;
+    /* 延迟执行：丢弃过渡帧并采样去极值平均后再更新零点 */
+    s_req_skip = WEIGH_AVG_SKIP;
+    s_req_cnt = 0;
+    s_track_cnt = 0;
+    s_req     = 1;
 }
 
 void weigh_calibrate(uint16_t ref_g01)
 {
     if (ref_g01 == 0) return;
 
-    /* 比例 = (当前码 - 零点) / 砝码克数 × 256 */
-    int32_t span = s_last_raw - s_cal.zero;
-    int64_t q8   = ((int64_t)span * 256) / (int64_t)ref_g01;
+    /* 延迟执行：丢弃过渡帧并采样去极值平均后再算比例 */
+    s_req_ref = ref_g01;
+    s_req_skip = WEIGH_AVG_SKIP;
+    s_req_cnt = 0;
+    s_track_cnt = 0;
+    s_req     = 2;
+}
 
-    if (q8 <= 0 || q8 > 0x7FFFFFFF) return; /* 读数方向反了或砝码重量不合理 */
-
-    s_cal.scale_q8 = (int32_t)q8;
-    s_cal.magic = WEIGH_CAL_MAGIC;
-    s_ready = 1;
+uint8_t weigh_apply_done(void)
+{
+    if (!s_req_done) return 0;
+    s_req_done = 0;
+    return 1;
 }
 
 void weigh_get_cal(weigh_cal_t *out)
