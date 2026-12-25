@@ -26,8 +26,12 @@
 #define WEIGH_SLOW_N    64  /* 显示用慢滤波：50 Hz 有效帧 → 1.28 s 窗口，进一步压低抖动 */
 #define WEIGH_SLOW_JUMP 50000 /* 慢滤波突变阈值（原始码，约 3.8 g）：大跳变时立即跟随 */
 #define WEIGH_AVG_N     64  /* 去皮/标定的采样次数：约 1.28 s 平均，提高标定精度 */
-#define WEIGH_AVG_SKIP  50  /* 请求后先丢弃的帧数（约 1 s）：避开装卸振荡与滤波过渡 */
 #define WEIGH_AVG_TRIM  8   /* 排序后两端各丢弃的帧数：剔除异常尖峰与瞬时抖动 */
+/* 去皮/标定前的稳定判定：慢滤波每 1 s 变化 < 0.03 g 连续 2 次才开始采样 */
+#define WEIGH_STABLE_STEP_N   50  /* 判定间隔：50 个有效帧 = 1 s */
+#define WEIGH_STABLE_OK_N     2   /* 连续满足次数（约 2 s）*/
+#define WEIGH_STABLE_BAND_PCT 3   /* 允许变化量：每克码数的 3%（0.03 g）*/
+#define WEIGH_STABLE_TIMEOUT  500 /* 最长等待 10 s，超时兜底直接采样 */
 /* 空载自动跟踪零点：读数长期贴近零点时缓慢修正零点，抵消温漂/卸载迟滞 */
 #define WEIGH_TRACK_BAND_G01 10   /* 进入跟踪的容差：±1.0 g（0.1 g 单位）*/
 #define WEIGH_TRACK_HOLD_N   150  /* 连续落在容差带内的有效帧数（50 Hz → 3 s）*/
@@ -62,12 +66,15 @@ static uint32_t s_last_frame; /* 最近一帧 32 位数据，供诊断 */
 static uint16_t s_track_cnt;    /* 连续落在零点容差带内的有效帧计数 */
 static uint8_t  s_track_enable; /* 是否允许跟踪：仅空载待机时由 app 打开 */
 
-/* 去皮/标定请求：丢弃过渡帧后采样 WEIGH_AVG_N 帧，去极值平均再执行 */
+/* 去皮/标定请求：等待读数稳定后采样 WEIGH_AVG_N 帧，去极值平均再执行 */
 static uint8_t  s_req;       /* 0=无 1=去皮 2=标定 */
 static uint8_t  s_req_done;  /* 请求已执行完成，等待 app 落盘 */
 static uint16_t s_req_ref;   /* 标定砝码重量，0.1 g */
 static int32_t  s_req_buf[WEIGH_AVG_N]; /* 采样缓存，用于排序去极值 */
-static uint8_t  s_req_skip;  /* 请求后剩余丢弃帧数 */
+static int32_t  s_req_prev;  /* 稳定判定基准：上次判定时的慢滤波原始码 */
+static uint16_t s_req_wait;  /* 稳定等待已用帧数（超时兜底）*/
+static uint8_t  s_req_chk;   /* 距下次稳定判定的帧数 */
+static uint8_t  s_req_ok;    /* 连续稳定次数 */
 static uint8_t  s_req_cnt;
 uint8_t g_weigh_raw[5];       /* 诊断用：最近一次 SPI 读到的 5 个原始字节 */
 uint8_t g_weigh_hist[16][5];  /* 诊断用：最近 16 帧原始字节（环形） */
@@ -233,13 +240,26 @@ static int32_t trimmed_avg(int32_t *buf, uint8_t n)
     return sum / (hi - lo);
 }
 
-/* 去皮/标定采样推进：先丢弃请求初期的过渡帧，再采样去极值平均后执行 */
-static void request_process(int32_t raw)
+/* 去皮/标定采样推进：先等待读数稳定，再采样去极值平均后执行 */
+static void request_process(int32_t raw, int32_t slow_raw)
 {
-    if (s_req_skip)
+    /* 稳定判定：慢滤波每 1 s 比较一次，连续 2 次变化 < 0.03 g 才开始采样；
+     * 超时兜底直接采样，避免异常噪声时请求永远不完成 */
+    if (s_req_ok < WEIGH_STABLE_OK_N && s_req_wait < WEIGH_STABLE_TIMEOUT)
     {
-        s_req_skip--; /* 丢弃装卸振荡/滤波爬升阶段的帧，避免污染零点与比例 */
-        return;
+        s_req_wait++;
+        if (++s_req_chk >= WEIGH_STABLE_STEP_N)
+        {
+            int32_t per_g = (s_cal.scale_q8 > 0) ? (s_cal.scale_q8 / 256)
+                                                 : (int32_t)(WEIGH_DEFAULT_SCALE_Q8 / 256);
+            int32_t band  = per_g * WEIGH_STABLE_BAND_PCT / 100;
+            int32_t diff  = slow_raw - s_req_prev;
+
+            s_req_ok   = (diff <= band && diff >= -band) ? (uint8_t)(s_req_ok + 1) : 0;
+            s_req_prev = slow_raw;
+            s_req_chk  = 0;
+        }
+        if (s_req_ok < WEIGH_STABLE_OK_N && s_req_wait < WEIGH_STABLE_TIMEOUT) return;
     }
 
     s_req_buf[s_req_cnt++] = raw;
@@ -267,7 +287,8 @@ static void request_process(int32_t raw)
         }
     }
     s_req = 0;
-    s_req_skip = 0;
+    s_req_ok = 0;
+    s_req_chk = 0;
     s_req_cnt = 0;
     s_track_cnt = 0; /* 零点/比例刚变化，重新计稳定时间 */
 }
@@ -289,7 +310,10 @@ void weigh_init(const weigh_cal_t *cal)
     s_req = 0;
     s_req_done = 0;
     s_req_ref = 0;
-    s_req_skip = 0;
+    s_req_prev = 0;
+    s_req_wait = 0;
+    s_req_chk = 0;
+    s_req_ok = 0;
     s_req_cnt = 0;
     s_cal = (weigh_cal_t){0};
     s_ready = 0;
@@ -417,8 +441,8 @@ int32_t weigh_read_raw(void)
         s_zero_valid = 1;
     }
 
-    /* 去皮/标定请求：先丢弃过渡帧，再采样去极值平均 */
-    if (s_req) request_process(raw);
+    /* 去皮/标定请求：先等待读数稳定，再采样去极值平均 */
+    if (s_req) request_process(raw, s_slow_raw);
 
     /* 空载自动跟踪零点：已标定、无去皮/标定请求且处于空载待机时生效 */
     if (s_ready && s_track_enable && !s_req) zero_track(s_slow_raw);
@@ -467,8 +491,11 @@ void weigh_zero_track_set(uint8_t enable)
 
 void weigh_tare(void)
 {
-    /* 延迟执行：丢弃过渡帧并采样去极值平均后再更新零点 */
-    s_req_skip = WEIGH_AVG_SKIP;
+    /* 延迟执行：等待读数稳定后采样去极值平均，再更新零点 */
+    s_req_prev = s_slow_raw;
+    s_req_wait = 0;
+    s_req_chk = 0;
+    s_req_ok = 0;
     s_req_cnt = 0;
     s_track_cnt = 0;
     s_req     = 1;
@@ -478,9 +505,12 @@ void weigh_calibrate(uint16_t ref_g01)
 {
     if (ref_g01 == 0) return;
 
-    /* 延迟执行：丢弃过渡帧并采样去极值平均后再算比例 */
+    /* 延迟执行：等待读数稳定后采样去极值平均，再算比例 */
     s_req_ref = ref_g01;
-    s_req_skip = WEIGH_AVG_SKIP;
+    s_req_prev = s_slow_raw;
+    s_req_wait = 0;
+    s_req_chk = 0;
+    s_req_ok = 0;
     s_req_cnt = 0;
     s_track_cnt = 0;
     s_req     = 2;
