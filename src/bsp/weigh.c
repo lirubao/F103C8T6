@@ -24,7 +24,11 @@
 #define WEIGH_GA_CODE   0x1 /* 增益 ×128（0=×64, 1=×128, 6=×1, 4=×4, 5=×8, 7=×2）*/
 #define WEIGH_FILTER_N  16  /* 控制用快滤波：50 Hz 有效帧 → 320 ms 窗口 */
 #define WEIGH_SLOW_N    64  /* 显示用慢滤波：50 Hz 有效帧 → 1.28 s 窗口，进一步压低抖动 */
-#define WEIGH_SLOW_JUMP 50000 /* 慢滤波突变阈值（原始码，约 3.8 g）：大跳变时立即跟随 */
+#define WEIGH_TRIM_LEN  2   /* 滚动滤波每帧额外剔除 1 个最大值 + 1 个最小值，防单帧尖峰 */
+#define WEIGH_FILTER_M  (WEIGH_FILTER_N + WEIGH_TRIM_LEN) /* 快滤波环形缓冲长度 */
+#define WEIGH_SLOW_M    (WEIGH_SLOW_N + WEIGH_TRIM_LEN)   /* 慢滤波环形缓冲长度 */
+#define WEIGH_SLOW_JUMP 50000 /* 慢滤波突变阈值（原始码，约 3.8 g）*/
+#define WEIGH_SLOW_JUMP_CONFIRM 3 /* 连续 3 帧（约 60 ms）越界才确认为真实装卸 */
 #define WEIGH_AVG_N     64  /* 去皮/标定的采样次数：约 1.28 s 平均，提高标定精度 */
 #define WEIGH_AVG_TRIM  8   /* 排序后两端各丢弃的帧数：剔除异常尖峰与瞬时抖动 */
 /* 去皮/标定前的稳定判定：慢滤波每 1 s 变化 < 0.03 g 连续 2 次才开始采样 */
@@ -47,18 +51,19 @@ static weigh_cal_t s_cal;
 static uint8_t     s_ready;
 static uint8_t     s_zero_valid; /* 零点是否可用（已标定或已取上电临时零点）*/
 
-static int32_t s_buf[WEIGH_FILTER_N];
+static int32_t s_buf[WEIGH_FILTER_M];
 static uint8_t s_idx;
 static uint8_t s_filled;
 static int32_t s_sum;
 static int32_t s_last_raw;
 
 /* 显示用慢滤波：长窗口平均，遇大跳变（放/取砝码）直接重置，避免响应迟钝 */
-static int32_t s_slow_buf[WEIGH_SLOW_N];
+static int32_t s_slow_buf[WEIGH_SLOW_M];
 static uint8_t s_slow_idx;
 static uint8_t s_slow_filled;
 static int64_t s_slow_sum;
 static int32_t s_slow_raw;
+static uint8_t s_jump_cnt; /* 慢滤波连续越界帧计数，用于确认真实载荷跳变 */
 
 static uint32_t s_last_frame; /* 最近一帧 32 位数据，供诊断 */
 
@@ -240,6 +245,23 @@ static int32_t trimmed_avg(int32_t *buf, uint8_t n)
     return sum / (hi - lo);
 }
 
+/* 滚动去极值平均：去掉窗口内 1 个最大值和 1 个最小值后求平均，
+ * 单帧坏值（SPI 误码、瞬态尖峰）不会整窗拉偏；filled 为 3 以下时退化为普通平均 */
+static int32_t ring_trimmed_avg(const int32_t *buf, uint8_t filled, int64_t sum)
+{
+    if (filled < 3) return (int32_t)(sum / filled);
+
+    int32_t mn = buf[0];
+    int32_t mx = buf[0];
+    for (uint8_t i = 1; i < filled; i++)
+    {
+        int32_t v = buf[i];
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    return (int32_t)((sum - mn - mx) / (filled - 2));
+}
+
 /* 去皮/标定采样推进：先等待读数稳定，再采样去极值平均后执行 */
 static void request_process(int32_t raw, int32_t slow_raw)
 {
@@ -306,6 +328,7 @@ void weigh_init(const weigh_cal_t *cal)
     s_slow_filled = 0;
     s_slow_sum = 0;
     s_slow_raw = 0;
+    s_jump_cnt = 0;
     s_last_frame = 0;
     s_req = 0;
     s_req_done = 0;
@@ -394,7 +417,7 @@ int32_t weigh_read_raw(void)
      * 被 R27 下拉读成 0：丢弃无效帧，只把有效转换结果送入滤波与平均 */
     if (raw == 0) return s_last_raw;
 
-    if (s_filled < WEIGH_FILTER_N)
+    if (s_filled < WEIGH_FILTER_M)
     {
         s_buf[s_idx] = raw;
         s_sum += raw;
@@ -405,34 +428,48 @@ int32_t weigh_read_raw(void)
         s_sum += raw - s_buf[s_idx]; /* 减去被覆盖的旧值 */
         s_buf[s_idx] = raw;
     }
-    s_idx = (uint8_t)((s_idx + 1) % WEIGH_FILTER_N);
+    s_idx = (uint8_t)((s_idx + 1) % WEIGH_FILTER_M);
 
-    s_last_raw = s_sum / s_filled;
+    s_last_raw = ring_trimmed_avg(s_buf, s_filled, s_sum);
 
-    /* 显示用慢滤波：放/取砝码的大跳变直接重置窗口立即跟随，稳态下 64 点平均压噪声 */
-    if (s_slow_filled == 0 ||
-        raw - s_slow_raw > WEIGH_SLOW_JUMP || s_slow_raw - raw > WEIGH_SLOW_JUMP)
+    /* 显示用慢滤波：单帧尖峰直接丢弃不写入窗口；连续越界才判定为真实装卸并重置，
+     * 稳态下用去极值滑动平均压噪声 */
+    if (s_slow_filled == 0)
     {
-        for (uint8_t i = 0; i < WEIGH_SLOW_N; i++) s_slow_buf[i] = raw;
-        s_slow_sum    = (int64_t)raw * WEIGH_SLOW_N;
-        s_slow_filled = WEIGH_SLOW_N;
+        for (uint8_t i = 0; i < WEIGH_SLOW_M; i++) s_slow_buf[i] = raw;
+        s_slow_sum    = (int64_t)raw * WEIGH_SLOW_M;
+        s_slow_filled = WEIGH_SLOW_M;
         s_slow_idx    = 0;
-        s_track_cnt   = 0; /* 大跳变后重新计时，避免把装卸瞬间当稳态 */
-    }
-    else if (s_slow_filled < WEIGH_SLOW_N)
-    {
-        s_slow_buf[s_slow_idx] = raw;
-        s_slow_sum += raw;
-        s_slow_filled++;
-        s_slow_idx = (uint8_t)((s_slow_idx + 1) % WEIGH_SLOW_N);
+        s_jump_cnt    = 0;
+        s_track_cnt   = 0;
     }
     else
     {
-        s_slow_sum += raw - s_slow_buf[s_slow_idx]; /* 减去被覆盖的旧值 */
-        s_slow_buf[s_slow_idx] = raw;
-        s_slow_idx = (uint8_t)((s_slow_idx + 1) % WEIGH_SLOW_N);
+        int32_t diff = raw - s_slow_raw;
+        int32_t step = (diff >= 0) ? diff : -diff;
+
+        if (step > WEIGH_SLOW_JUMP)
+        {
+            /* 越界帧先计数，未达到确认次数前丢弃，避免单帧尖峰拉偏整窗 */
+            if (++s_jump_cnt >= WEIGH_SLOW_JUMP_CONFIRM)
+            {
+                for (uint8_t i = 0; i < WEIGH_SLOW_M; i++) s_slow_buf[i] = raw;
+                s_slow_sum    = (int64_t)raw * WEIGH_SLOW_M;
+                s_slow_filled = WEIGH_SLOW_M;
+                s_slow_idx    = 0;
+                s_jump_cnt    = 0;
+                s_track_cnt   = 0; /* 大跳变后重新计时，避免把装卸瞬间当稳态 */
+            }
+        }
+        else
+        {
+            s_jump_cnt = 0;
+            s_slow_sum += raw - s_slow_buf[s_slow_idx]; /* 减去被覆盖的旧值 */
+            s_slow_buf[s_slow_idx] = raw;
+            s_slow_idx = (uint8_t)((s_slow_idx + 1) % WEIGH_SLOW_M);
+        }
     }
-    s_slow_raw = (int32_t)(s_slow_sum / s_slow_filled);
+    s_slow_raw = ring_trimmed_avg(s_slow_buf, s_slow_filled, s_slow_sum);
 
     /* 未标定且尚无零点：滤波填满后以上电读数作临时零点，避免显示巨大偏置 */
     if (!s_zero_valid && s_filled >= WEIGH_FILTER_N)
