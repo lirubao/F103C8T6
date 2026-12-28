@@ -52,7 +52,10 @@ static uint8_t sample_raw(void)
 /** 把位图解释成业务字段 */
 static void apply_raw(uint8_t bits)
 {
-    s_addr    = (uint8_t)(bits & 0x0F);
+    /* 依据《板号调整说明(ON为0)》：ON=接地=0、OFF=上拉=1，
+     * 位3=地址bit3(权重8)…位6=地址bit0(权重1)，故取反后低4位为地址值。
+     * 对应表：称1=000000(位3~6全ON)→addr0；称16=001111→addr15。 */
+    s_addr    = (uint8_t)((~bits) & 0x0F);
     s_enabled = (uint8_t)((bits & 0x10) ? 1U : 0U);
 #if DIP_MASTER_WHEN_ON
     s_master = (uint8_t)((bits & 0x20) ? 1U : 0U);
