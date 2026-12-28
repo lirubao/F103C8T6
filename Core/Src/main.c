@@ -27,7 +27,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "board.h"
+#include "buzzer.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -87,7 +88,7 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
-
+  board_early_init(); /* 关 JTAG 留 SWD，确保 PA15/PB3/PB4 作为 GPIO 前已切换 */
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
@@ -97,7 +98,8 @@ int main(void)
   MX_TIM4_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-
+  /* 上电自检提示音：先静音 2 秒，再高电平 0.5 秒（应听到蜂鸣器响），再静音 */
+  buzzer_startup_test();
   /* USER CODE END 2 */
 
   /* Init scheduler */

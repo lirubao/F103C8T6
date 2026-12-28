@@ -25,4 +25,7 @@ void step_init(void);
 /* 相对运动：dir 0/1 选择方向，pulses 脉冲数，pps 脉冲频率上限 1000 */
 void step_move(step_ch_t ch, uint8_t dir, uint16_t pulses, uint16_t pps);
 
+/* 两路 STEP/DIR 全部拉低（安全关断用）；使用硬件脉冲前需先停止定时器 */
+void step_stop_all(void);
+
 #endif /* __STEP_H */

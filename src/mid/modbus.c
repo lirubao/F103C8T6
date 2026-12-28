@@ -36,18 +36,19 @@
 #include "buzzer.h"
 #include "crc16.h"
 #include "modbus.h"
+#include "mb_map.h"
 #include "pwm.h"
 
-#define MB_BUF_SIZE     64   /* 帧缓冲，满足常规 HMI 读写 */
-#define MB_GAP_MS       2    /* 帧间静默阈值：115200 下 3.5 字符约 0.3 ms，取 2 ms 留余量 */
+#define MB_BUF_SIZE       160  /* 帧缓冲：支持整块读写配方（≤64 寄存器） */
+#define MB_REG_READ_MAX   64   /* FC03/04 单次最多读 64 个寄存器 */
+#define MB_REG_WRITE_MAX  64   /* FC16 单次最多写 64 个寄存器 */
 
 #define MB_COIL_NUM     12
 #define MB_COIL_CMD     3    /* 3 号及之后为命令型线圈（执行后自动归零）*/
 #define MB_DI_NUM       8
-#define MB_REG_NUM      28
 #define MB_REG_WR_NUM   13   /* 4x 中可写的参数区 0~12（PARAM_REG_NUM）*/
-#define MB_REG_CAL_REF  13   /* 标定砝码重量（0.1g），配合命令线圈 11 */
-#define MB_REG_WR_LAST  MB_REG_CAL_REF /* 0~13 可写，14 起为只读/保留 */
+#define MB_REG_CAL_REF  13   /* 标定砝码重量（0.1g），配合命令线圈 11（旧地址）*/
+#define MB_REG_WR_LAST  MB_REG_CAL_REF /* 0~13 可写，14 起为只读/保留/扩展区 */
 #define MB_REG_STATUS   16   /* 状态字 */
 #define MB_REG_WEIGHT   17   /* 当前重量 */
 #define MB_REG_COUNT    18   /* 累计包数 */
@@ -60,6 +61,7 @@
 #define MB_REG_ADC2     26   /* 反馈电压 mV：副振 */
 #define MB_REG_ADC3     27   /* 反馈电压 mV：主振 */
 #define MB_FW_VERSION   0x0101
+#define MB_EXT_BASE     0x0020U /* 扩展寄存器区起始地址 */
 
 /* 状态字位定义见 modbus.h（ST_*），
  * 本文件只负责把协议层状态与 app 层业务状态合并 */
@@ -70,7 +72,15 @@
 
 static const mb_params_hooks_t *s_params_hooks; /* app/params 层注入 */
 static const mb_actions_t      *s_actions;      /* app/head 层注入 */
+static const mb_ext_hooks_t    *s_ext_hooks;    /* app/mode 层注入（扩展区） */
 static uint16_t (*s_status_cb)(void);           /* app 层业务状态位 */
+static uint32_t s_crc_err;                      /* CRC 错误计数 */
+static uint32_t s_frame_err;                    /* 非法帧计数 */
+static uint32_t s_count32;                      /* 32 位累计包数 */
+static uint8_t  s_have_link;                    /* 已收到过本站有效帧 */
+static uint8_t  s_link_ok;                      /* 通信正常标志 */
+static uint8_t  s_link_lost;                    /* 已通知超时丢失 */
+static uint32_t s_last_valid_tick;              /* 最近有效帧时刻（ms） */
 
 static uint8_t  s_rx_buf[MB_BUF_SIZE];
 static volatile uint16_t s_rx_len;
@@ -130,7 +140,7 @@ static void coil_command(uint16_t addr)
         s_run = 0;
         s_alarm = ALARM_NONE;
         break;
-    case 6: s_count = 0; break;
+    case 6: modbus_count_clear(); break;
     case 7: /* 参数保存（app 层通过钩子注入）*/
         if (s_params_hooks && s_params_hooks->do_save &&
             s_params_hooks->do_save() != 0) s_alarm = ALARM_SAVE_FAIL;
@@ -182,8 +192,8 @@ static uint8_t di_read(uint16_t addr)
 
     switch (addr)
     {
-    case 0: return (board_opto_get() & 0x01) ? 1 : 0; /* SN1 */
-    case 1: return (board_opto_get() & 0x02) ? 1 : 0; /* SN2 */
+    case 0: return (board_opto_get_debounced() & 0x01) ? 1 : 0; /* SN1（消抖后） */
+    case 1: return (board_opto_get_debounced() & 0x02) ? 1 : 0; /* SN2（消抖后） */
     case 2: return (st & ST_RUN) ? 1 : 0;
     case 3: return (st & ST_READY) ? 1 : 0;
     case 4: return (st & ST_ALARM) ? 1 : 0;
@@ -192,45 +202,79 @@ static uint8_t di_read(uint16_t addr)
     }
 }
 
-/* 参数寄存器 0~6 通过 app 层注入的钩子读写 */
-static uint16_t reg_read(uint16_t addr)
+/* 统一读取一个寄存器：返回 0=成功；非 0=Modbus 异常码 */
+static uint8_t reg_get(uint16_t addr, uint16_t *out)
 {
+    uint16_t v = 0;
+
     if (addr < MB_REG_WR_NUM)
     {
         if (s_params_hooks && s_params_hooks->param_read)
-            return s_params_hooks->param_read(addr);
-        return 0;
+            v = s_params_hooks->param_read(addr);
     }
-
-    switch (addr)
+    else if (addr >= MB_EXT_BASE)
     {
-    case MB_REG_CAL_REF: return s_cal_ref;
-    case MB_REG_STATUS:  return status_word();
-    case MB_REG_WEIGHT:  return s_weight;
-    case MB_REG_COUNT:   return s_count;
-    case MB_REG_ALARM:   return s_alarm;
-    case MB_REG_VERSION: return MB_FW_VERSION;
-    case MB_REG_DBG0:    return s_dbg[0];
-    case MB_REG_DBG1:    return s_dbg[1];
-    case MB_REG_ADC0:    return s_adc[0];
-    case MB_REG_ADC1:    return s_adc[1];
-    case MB_REG_ADC2:    return s_adc[2];
-    case MB_REG_ADC3:    return s_adc[3];
-    default: return 0; /* 预留区 */
+        /* 扩展区（公共/命令/多头/螺旋/配方）交 app/mode 层处理 */
+        if (!s_ext_hooks || !s_ext_hooks->read) return 0x02;
+        return s_ext_hooks->read(addr, out);
     }
+    else
+    {
+        switch (addr)
+        {
+        case MB_REG_CAL_REF: v = s_cal_ref; break;
+        case MB_REG_STATUS:  v = status_word(); break;
+        case MB_REG_WEIGHT:  v = s_weight; break;
+        case MB_REG_COUNT:   v = s_count; break;
+        case MB_REG_ALARM:   v = s_alarm; break;
+        case MB_REG_VERSION: v = MB_FW_VERSION; break;
+        case MB_REG_DBG0:    v = s_dbg[0]; break;
+        case MB_REG_DBG1:    v = s_dbg[1]; break;
+        case MB_REG_ADC0:    v = s_adc[0]; break;
+        case MB_REG_ADC1:    v = s_adc[1]; break;
+        case MB_REG_ADC2:    v = s_adc[2]; break;
+        case MB_REG_ADC3:    v = s_adc[3]; break;
+        default:             v = 0; break; /* 0x000E/0F/17/1C~1F 预留可读 0 */
+        }
+    }
+    if (out) *out = v;
+    return 0;
 }
 
-/* 返回 0 = 写入成功；1 = 地址只读或钩子未注册 */
-static uint8_t reg_write(uint16_t addr, uint16_t value)
+/* 统一写入前校验：返回 0=合法；非 0=Modbus 异常码 */
+static uint8_t reg_check(uint16_t addr, uint16_t value)
 {
-    if (addr == MB_REG_CAL_REF) /* 标定砝码重量：协议层自持，不需要 app */
+    if (addr == MB_REG_CAL_REF)
+    {
+        return (value >= 1U && value <= 60000U) ? 0U : 0x03U;
+    }
+    if (addr < MB_REG_WR_NUM)
+    {
+        if (s_params_hooks && s_params_hooks->param_check)
+            return s_params_hooks->param_check(addr, value) ? 0x03U : 0U;
+        return 0U;
+    }
+    if (addr < MB_EXT_BASE) return 0x02U; /* 14~31 非参数区，只读/保留 */
+    if (!s_ext_hooks || !s_ext_hooks->check) return 0x02U;
+    return s_ext_hooks->check(addr, value);
+}
+
+/* 统一写入：返回 0=成功；非 0=Modbus 异常码 */
+static uint8_t reg_apply(uint16_t addr, uint16_t value)
+{
+    if (addr == MB_REG_CAL_REF)
     {
         s_cal_ref = value;
-        return 0;
+        return 0U;
     }
-    if (addr >= MB_REG_WR_NUM) return 1;
-    if (!s_params_hooks || !s_params_hooks->param_write) return 1;
-    return s_params_hooks->param_write(addr, value);
+    if (addr < MB_REG_WR_NUM)
+    {
+        if (!s_params_hooks || !s_params_hooks->param_write) return 0x02U;
+        return s_params_hooks->param_write(addr, value) ? 0x03U : 0U;
+    }
+    if (addr < MB_EXT_BASE) return 0x02U;
+    if (!s_ext_hooks || !s_ext_hooks->write) return 0x02U;
+    return s_ext_hooks->write(addr, value);
 }
 
 static void mb_reply(uint8_t *frame, uint16_t len)
@@ -278,29 +322,33 @@ static void mb_read_bits(const uint8_t *req, uint8_t *rsp, uint16_t *rsp_len,
     *rsp_len = (uint16_t)(3 + rsp[2]);
 }
 
-/* 写多个寄存器（FC16）：先整帧校验，全部合法才落盘，避免半写 */
+/* 写多个寄存器（FC16）：先整帧范围校验，全部合法才落盘，避免半写 */
 static void mb_write_regs(const uint8_t *req, uint16_t len, uint8_t *rsp, uint16_t *rsp_len)
 {
     uint16_t start = (uint16_t)((req[2] << 8) | req[3]);
     uint16_t count = (uint16_t)((req[4] << 8) | req[5]);
     uint8_t  bytes = req[6];
 
-    if (count == 0 || count > 8 || bytes != count * 2 ||
+    if (count == 0 || count > MB_REG_WRITE_MAX || bytes != count * 2 ||
         len < (uint16_t)(9 + bytes))
     {
         mb_exception(req, 0x03); /* 非法数据值 */
         return;
     }
-    /* 0~13 可写；14 起为只读或保留，越界报异常 02 */
-    if (start > MB_REG_WR_LAST || (uint32_t)start + count > (uint32_t)MB_REG_WR_LAST + 1)
-    {
-        mb_exception(req, 0x02); /* 含只读或越界地址 */
-        return;
-    }
 
+    /* 第一遍：整帧预校验（含范围/模式/运行锁），任一非法整帧拒绝 */
     for (uint16_t i = 0; i < count; i++)
     {
-        reg_write((uint16_t)(start + i), (uint16_t)((req[7 + i * 2] << 8) | req[8 + i * 2]));
+        uint16_t v = (uint16_t)((req[7 + i * 2] << 8) | req[8 + i * 2]);
+        uint8_t ex = reg_check((uint16_t)(start + i), v);
+        if (ex) { mb_exception(req, ex); return; }
+    }
+    /* 第二遍：全部落盘 */
+    for (uint16_t i = 0; i < count; i++)
+    {
+        uint16_t v = (uint16_t)((req[7 + i * 2] << 8) | req[8 + i * 2]);
+        uint8_t ex = reg_apply((uint16_t)(start + i), v);
+        if (ex) { mb_exception(req, ex); return; }
     }
 
     memcpy(rsp, req, 6); /* 回显：地址 + 功能码 + 起始 + 数量 */
@@ -323,10 +371,29 @@ void modbus_adc_set(uint16_t gate_main, uint16_t gate_sub,
 
 static void mb_handle(const uint8_t *req, uint16_t len)
 {
-    if (len < 8) return;                              /* 最短帧：地址+功能+4字段+CRC */
-    if (req[0] != s_slave_addr) return;               /* 非本站 */
+    if (len < 4) { s_frame_err++; return; }
+    if (req[0] != s_slave_addr) return;               /* 非本站，不计数不响应 */
+    if (len < 8) { s_frame_err++; return; }           /* 本站帧长不足 */
     if (crc16_modbus(req, (uint16_t)(len - 2)) !=
-        (uint16_t)(req[len - 2] | (req[len - 1] << 8))) return; /* CRC 错，丢弃 */
+        (uint16_t)(req[len - 2] | (req[len - 1] << 8)))
+    {
+        s_crc_err++;                                  /* CRC 错误计数并丢弃 */
+        return;
+    }
+
+    /* 收到本站有效帧：刷新链路活跃时间；若曾超时丢失则通知恢复 */
+    s_last_valid_tick = osKernelGetTickCount();
+    s_have_link = 1;
+    if (!s_link_ok)
+    {
+        s_link_ok = 1;
+        if (s_link_lost)
+        {
+            s_link_lost = 0;
+            if (s_ext_hooks && s_ext_hooks->on_link_restored)
+                s_ext_hooks->on_link_restored();
+        }
+    }
 
     uint8_t  fc     = req[1];
     uint16_t start  = (uint16_t)((req[2] << 8) | req[3]);
@@ -346,20 +413,31 @@ static void mb_handle(const uint8_t *req, uint16_t len)
 
     case 0x03: /* 读保持寄存器 */
     case 0x04: /* 读输入寄存器 */
-        if (arg == 0 || (start + arg) > MB_REG_NUM)
+        if (arg == 0 || arg > MB_REG_READ_MAX ||
+            (uint32_t)start + arg > 0x10000UL)
         {
-            mb_exception(req, 0x02);
+            mb_exception(req, 0x03);
             return;
         }
         rsp[0] = req[0];
         rsp[1] = fc;
         rsp[2] = (uint8_t)(arg * 2);
+        /* 整段读取放临界区，避免与 10ms 业务任务并发更新造成 32 位/多寄存器撕裂 */
+        taskENTER_CRITICAL();
         for (uint16_t i = 0; i < arg; i++)
         {
-            uint16_t v = reg_read((uint16_t)(start + i));
+            uint16_t v = 0;
+            uint8_t ex = reg_get((uint16_t)(start + i), &v);
+            if (ex)
+            {
+                taskEXIT_CRITICAL();
+                mb_exception(req, ex);
+                return;
+            }
             rsp[3 + i * 2] = (uint8_t)(v >> 8);
             rsp[4 + i * 2] = (uint8_t)(v & 0xFF);
         }
+        taskEXIT_CRITICAL();
         rsp_len = (uint16_t)(3 + arg * 2);
         break;
 
@@ -375,15 +453,18 @@ static void mb_handle(const uint8_t *req, uint16_t len)
         break;
 
     case 0x06: /* 写单个保持寄存器 */
-        if (start > MB_REG_WR_LAST)
+    {
+        uint8_t ex = reg_check(start, arg);
+        if (ex == 0) ex = reg_apply(start, arg);
+        if (ex)
         {
-            mb_exception(req, 0x02);
+            mb_exception(req, ex);
             return;
         }
-        reg_write(start, arg);
         memcpy(rsp, req, 6);
         rsp_len = 6;
         break;
+    }
 
     case 0x0F: /* 写多个线圈 */
     {
@@ -424,6 +505,18 @@ static void mb_handle(const uint8_t *req, uint16_t len)
     if (rsp_len) mb_reply(rsp, rsp_len);
 }
 
+/* 按当前串口参数计算 3.5 字符静默时间（ms），最低 2ms */
+static uint32_t frame_gap_ms(void)
+{
+    uint32_t baud = huart2.Init.BaudRate;
+    uint32_t bits = (huart2.Init.WordLength == UART_WORDLENGTH_9B) ? 11U : 10U;
+    uint32_t gap;
+
+    if (baud < 1200U) baud = 115200U;
+    gap = (uint32_t)(((7U * bits * 1000U) + (2U * baud) - 1U) / (2U * baud)); /* 3.5×bits/baud */
+    return (gap < 2U) ? 2U : gap;
+}
+
 static void modbus_task(void *argument)
 {
     (void)argument;
@@ -433,8 +526,22 @@ static void modbus_task(void *argument)
     {
         osDelay(1);
 
+        /* 通信超时监测：按 0x0033 阈值判定，触发一次 on_link_lost */
+        if (s_have_link && s_link_ok && s_ext_hooks &&
+            s_ext_hooks->comm_timeout_ms && s_ext_hooks->on_link_lost)
+        {
+            uint16_t to = s_ext_hooks->comm_timeout_ms();
+            if (to >= 100U &&
+                (osKernelGetTickCount() - s_last_valid_tick) > (uint32_t)to)
+            {
+                s_link_ok = 0;
+                s_link_lost = 1;
+                s_ext_hooks->on_link_lost();
+            }
+        }
+
         if (s_rx_len == 0) continue;
-        if ((osKernelGetTickCount() - s_last_rx_tick) < MB_GAP_MS) continue;
+        if ((osKernelGetTickCount() - s_last_rx_tick) < frame_gap_ms()) continue;
 
         /* 取帧期间屏蔽接收中断，避免与 ISR 争用缓冲 */
         uint16_t len;
@@ -473,7 +580,7 @@ void USART2_IRQHandler(void)
 
 static const osThreadAttr_t s_modbus_task_attr = {
     .name       = "modbus",
-    .stack_size = 512,
+    .stack_size = 1024, /* 含 160 字节帧缓冲 + 扩展读写/Flash 保存调用链，留足栈 */
     .priority   = (osPriority_t)osPriorityAboveNormal,
 };
 
@@ -487,6 +594,11 @@ void modbus_register_actions(const mb_actions_t *a)
     s_actions = a;
 }
 
+void modbus_register_ext(const mb_ext_hooks_t *h)
+{
+    s_ext_hooks = h;
+}
+
 void modbus_set_status(uint16_t (*fn)(void))
 {
     s_status_cb = fn;
@@ -495,7 +607,17 @@ void modbus_set_status(uint16_t (*fn)(void))
 void modbus_count_inc(void)
 {
     if (s_count < 0xFFFF) s_count++;
+    if (s_count32 < 0xFFFFFFFFUL) s_count32++;
 }
+
+uint16_t modbus_legacy_status(void) { return status_word(); }
+uint16_t modbus_alarm_get(void) { return s_alarm; }
+uint16_t modbus_cal_ref_get(void) { return s_cal_ref; }
+uint32_t modbus_count32_get(void) { return s_count32; }
+void     modbus_count_clear(void) { s_count = 0; s_count32 = 0; }
+uint32_t modbus_crc_error_count(void) { return s_crc_err; }
+uint32_t modbus_frame_error_count(void) { return s_frame_err; }
+uint8_t  modbus_link_ok(void) { return s_link_ok; }
 
 void modbus_weight_set(uint16_t weight)
 {
@@ -511,6 +633,13 @@ void modbus_dbg_set(uint16_t word0, uint16_t word1)
 void modbus_init(void)
 {
     memset(s_coils, 0, sizeof(s_coils));
+    s_crc_err = 0;
+    s_frame_err = 0;
+    s_count32 = 0;
+    s_have_link = 0;
+    s_link_ok = 0;
+    s_link_lost = 0;
+    s_last_valid_tick = osKernelGetTickCount();
 
     /* 中断优先级必须 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY(5)，否则会破坏 RTOS 临界区 */
     HAL_NVIC_SetPriority(USART2_IRQn, 5, 0);

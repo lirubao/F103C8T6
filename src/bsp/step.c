@@ -15,6 +15,15 @@ void step_init(void)
                       BOARD_STEP1_DIR_PIN | BOARD_STEP2_DIR_PIN, GPIO_PIN_RESET);
 }
 
+void step_stop_all(void)
+{
+    /* STEP 为 NPN 开集驱动：MCU 低 = 输出关断，安全停止时全部拉低 */
+    HAL_GPIO_WritePin(BOARD_STEPPER_PORT,
+                      BOARD_STEP1_STEP_PIN | BOARD_STEP1_DIR_PIN |
+                      BOARD_STEP2_STEP_PIN | BOARD_STEP2_DIR_PIN,
+                      GPIO_PIN_RESET);
+}
+
 void step_move(step_ch_t ch, uint8_t dir, uint16_t pulses, uint16_t pps)
 {
     uint16_t step_pin;

@@ -39,6 +39,7 @@ typedef struct
     void     (*do_restore_default)(void);       /**< 恢复默认；命令线圈 8 */
     uint16_t (*param_read)(uint16_t addr);       /**< 读参数寄存器 0~12 */
     uint8_t  (*param_write)(uint16_t addr, uint16_t val); /**< 写参数寄存器，返回 0=OK */
+    uint8_t  (*param_check)(uint16_t addr, uint16_t val); /**< 写前范围校验，返回 0=合法 */
 } mb_params_hooks_t;
 
 /* 命令动作钩子（app/head 层注册）*/
@@ -82,5 +83,35 @@ void modbus_set_addr(uint8_t addr);
  */
 void modbus_adc_set(uint16_t gate_main, uint16_t gate_sub,
                     uint16_t vib_sub, uint16_t vib_main);
+
+/**
+ * @brief 扩展寄存器区（0x0020~0x0FFF）钩子，由 app/mode 层注册
+ *
+ * read/check/write 返回 0=成功；非 0 返回 Modbus 异常码（0x02/0x03/0x04/0x06）。
+ * check 用于 FC16 整帧预校验，保证任一寄存器非法则整帧不落盘。
+ * on_link_lost 在通信超时（无有效帧超过 comm_timeout_ms）时调用一次；
+ * on_link_restored 在超时后重新收到有效帧时调用一次。
+ */
+typedef struct
+{
+    uint8_t  (*read)(uint16_t addr, uint16_t *val);
+    uint8_t  (*check)(uint16_t addr, uint16_t val);
+    uint8_t  (*write)(uint16_t addr, uint16_t val);
+    uint16_t (*comm_timeout_ms)(void);
+    void     (*on_link_lost)(void);
+    void     (*on_link_restored)(void);
+} mb_ext_hooks_t;
+
+void modbus_register_ext(const mb_ext_hooks_t *h);
+
+/* 供 app/mode 层读取协议层统计与共享状态 */
+uint16_t modbus_legacy_status(void); /* 旧状态字（0x0010）当前值 */
+uint16_t modbus_alarm_get(void);     /* 报警码（0x0013） */
+uint16_t modbus_cal_ref_get(void);   /* 标定砝码重量（0x000D） */
+uint32_t modbus_count32_get(void);   /* 32 位累计包数 */
+void     modbus_count_clear(void);   /* 清累计包数（16/32 位同时清） */
+uint32_t modbus_crc_error_count(void);
+uint32_t modbus_frame_error_count(void);
+uint8_t  modbus_link_ok(void);       /* 1=通信正常（超时前收到过有效帧） */
 
 #endif /* __MODBUS_H */

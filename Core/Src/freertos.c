@@ -27,11 +27,13 @@
 /* USER CODE BEGIN Includes */
 #include "head.h"
 #include "modbus.h"
+#include "mode.h"
 #include "params.h"
 #include "dip.h"
 #include "opto.h"
 #include "adc_fb.h"
 #include "wdg.h"
+#include "safety.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -101,7 +103,9 @@ void MX_FREERTOS_Init(void) {
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
+  safety_init(); /* 上电先强制安全电平：门关/PWM 关/步进停/蜂鸣器关/CS# 高 */
   params_init(); /* 加载参数 + 注册 Modbus 参数钩子（必须先于 modbus_init）*/
+  mode_init();   /* 双工艺扩展寄存器/命令钩子 + 模式默认运行副本 */
   dip_init();    /* 拨码：关 JTAG 保留 SWD，读主/从、开/关、4 位地址 */
   opto_init();   /* 光耦 SN1/SN2（PC13/PC14）*/
   adc_fb_init(); /* 反馈电压 ADC1：PA4~PA7 */

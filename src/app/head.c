@@ -96,6 +96,7 @@ static void head_close_doors(void)
 
 void head_start(void)
 {
+    if (weigh_flags() & WF_CAL_BUSY) return; /* 校准进行中禁止启动加料 */
     s_alarm = 0;
     s_manual = 0;
     s_run = 1;
@@ -173,8 +174,8 @@ static void head_process(void)
         break;
 
     case HD_READY:
-        /* YX 放料请求：PC13 光耦闭合（低有效，board_opto_get 已取反）*/
-        if (board_opto_get() & 0x01)
+        /* YX 放料请求：PC13 光耦闭合（低有效，使用消抖后的电平） */
+        if (board_opto_get_debounced() & 0x01)
         {
             gate_set(GATE_BUCKET, 1);
             gate_set(GATE_COLLECT, 1);
@@ -265,6 +266,8 @@ static void head_task(void *argument)
 /* 去皮：请求多点平均后更新零点；完成事件在 head_task 中统一落盘 */
 static void head_tare(void)
 {
+    /* 运行中或已有校准请求进行时拒绝，防止误触把运行中的秤清零 */
+    if (s_run || (weigh_flags() & WF_CAL_BUSY)) return;
     weigh_tare();
 }
 
@@ -272,12 +275,13 @@ static void head_tare(void)
 static void head_calibrate(uint16_t ref_g01)
 {
     if (ref_g01 == 0) return;
+    if (s_run || (weigh_flags() & WF_CAL_BUSY)) return;
     weigh_calibrate(ref_g01);
 }
 
 static const osThreadAttr_t s_head_task_attr = {
     .name       = "head",
-    .stack_size = 768,          /* 内含 step_move 阻塞调用，留足栈 */
+    .stack_size = 1024,         /* 含 step_move 与校准保存调用链，留足栈 */
     .priority   = (osPriority_t)osPriorityNormal,
 };
 
@@ -295,7 +299,11 @@ void head_init(void)
 {
     step_init();
     gate_init();
+    pwm_start();                  /* 初始化 TIM4 通道但保持输出关闭，等加料时使能 */
     weigh_init(params_cal_get()); /* 加载已保存的零点/比例 */
+    /* 取零值延时与重量补偿跟随参数（称重初始化后显式同步一次） */
+    weigh_zero_settle_set(g_params.settle_ms);
+    weigh_set_compensation((int16_t)g_params.weight_comp);
     head_enter(HD_IDLE);
 
     modbus_register_actions(&s_actions);

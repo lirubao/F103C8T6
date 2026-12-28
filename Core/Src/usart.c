@@ -19,6 +19,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "usart.h"
+#include "uart.h"
 
 /* USER CODE BEGIN 0 */
 
@@ -39,13 +40,12 @@ void MX_USART2_UART_Init(void)
 
   /* USER CODE END USART2_Init 1 */
   huart2.Instance = USART2;
-  huart2.Init.BaudRate = 115200;
-  huart2.Init.WordLength = UART_WORDLENGTH_8B;
   huart2.Init.StopBits = UART_STOPBITS_1;
-  huart2.Init.Parity = UART_PARITY_NONE;
   huart2.Init.Mode = UART_MODE_TX_RX;
   huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
   huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  /* 波特率/字长/校验由 UART_CFG_DEFAULT 宏决定（9600/115200、8N1/8E1 可配） */
+  uart_fill_cfg(&huart2, UART_CFG_DEFAULT);
   if (HAL_UART_Init(&huart2) != HAL_OK)
   {
     Error_Handler();

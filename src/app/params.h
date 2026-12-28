@@ -2,10 +2,12 @@
  * @file  params.h
  * @brief 工艺参数（HMI 可写、可掉电保存）
  *
- * 参数项依据《多头称说明书 V2.52》的配方设置/主震幅微调/高级设置整理。
- * 字段顺序即 Modbus 保持寄存器 4x 地址 0~12 的顺序，全部 uint16、无填充。
+ * 存储：末 8 页 Flash 中前 2 页做系统参数双备份（0x0800E000/0x0800E400），
+ * 每条记录带 magic、结构版本、序号 seq、负载长度与 CRC16；写入时擦写另一
+ * 备份并读回校验，失败保留旧备份。首次升级可从旧单页 0x0800FC00 迁移。
  *
- * 存储位置：Flash 最后一页 0x0800FC00（1 KB）。固件约 17 KB，远小于 63 KB。
+ * 运行副本 params_t 前 13 项仍对应旧 Modbus 4x0~12，保持 HMI 兼容。
+ * 同记录还保存 device_type、当前配方号、串口配置、通信故障策略等扩展字段。
  */
 #ifndef __PARAMS_H
 #define __PARAMS_H
@@ -33,7 +35,7 @@ typedef struct
 
 #define PARAM_REG_NUM 13 /* 4x 参数区寄存器个数（地址 0~12）*/
 
-extern params_t g_params;      /* 运行副本，Modbus 直接读写该结构 */
+extern params_t g_params;       /* 运行副本，Modbus 直接读写该结构 */
 extern uint8_t  g_params_dirty; /* 1 = 已修改但未保存到 Flash */
 
 void    params_init(void);            /* 总入口：加载 + 注册 Modbus 钩子 */
@@ -42,8 +44,20 @@ uint8_t params_save(void);            /* 0 = 保存成功，1 = 失败 */
 void    params_restore_default(void); /* 恢复出厂默认（仅 RAM，需再保存） */
 void    params_clamp(void);           /* 按量程钳制越界值 */
 
-/* 称重校准值：与工艺参数同页保存 */
+/* 称重校准值：与工艺参数同记录保存 */
 const weigh_cal_t *params_cal_get(void);
 void params_cal_update(const weigh_cal_t *cal); /* 立即写 Flash */
+
+/* 扩展持久化字段访问器（后续阶段 Modbus/模式管理使用） */
+uint16_t params_device_type(void);
+void     params_set_device_type(uint16_t type);      /* 0=多头 1=螺旋 */
+uint16_t params_current_recipe(void);
+void     params_set_current_recipe(uint16_t idx);
+uint16_t params_serial_cfg(void);
+void     params_set_serial_cfg(uint16_t cfg);
+uint16_t params_comm_policy(void);
+void     params_set_comm_policy(uint16_t policy);
+uint16_t params_comm_timeout_ms(void);
+void     params_set_comm_timeout_ms(uint16_t ms);
 
 #endif /* __PARAMS_H */

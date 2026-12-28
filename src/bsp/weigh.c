@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @file  weigh.c
  * @brief CS5551 称重 ADC：SPI 命令帧 + 连续转换读取 + 滤波 + 零点/比例换算
  *
@@ -43,6 +43,10 @@
 #define WEIGH_TRACK_RATE     1000 /* 每帧最大修正 1/1000 g（50 Hz → 0.05 g/s）*/
 /* 未标定时的临时比例：按 1000 码/g 估算，仅让 HMI 在标定前也能看到读数变化 */
 #define WEIGH_DEFAULT_SCALE_Q8 (1000LL * 256)
+/* 原始码饱和/越界判定：31 位补码最大约 ±0x3FFFFFFF，接近满幅视为异常帧 */
+#define WEIGH_RAW_SAT_LIMIT    0x3FFFFF00
+#define WEIGH_NO_FRAME_MAX     50   /* 50 次采样×10 ms = 500 ms 无有效帧判故障 */
+#define WEIGH_SETTLE_FRAME_MS  20   /* 有效帧周期约 20 ms（50 Hz 码率） */
 
 /* 命令帧常量（奇校验已算入）*/
 #define CMD_CONV_CONT   0x82 /* 连续转换，使用 CONV_CONF00 */
@@ -73,6 +77,8 @@ static uint8_t  s_track_enable; /* 是否允许跟踪：仅空载待机时由 ap
 
 /* 去皮/标定请求：等待读数稳定后采样 WEIGH_AVG_N 帧，去极值平均再执行 */
 static uint8_t  s_req;       /* 0=无 1=去皮 2=标定 */
+static uint8_t  s_cal_state; /* weigh_cal_state_t：对外校准状态 */
+static uint8_t  s_self_test; /* 上电自检错误位 WEIGH_ST_* */
 static uint8_t  s_req_done;  /* 请求已执行完成，等待 app 落盘 */
 static uint16_t s_req_ref;   /* 标定砝码重量，0.1 g */
 static int32_t  s_req_buf[WEIGH_AVG_N]; /* 采样缓存，用于排序去极值 */
@@ -81,6 +87,19 @@ static uint16_t s_req_wait;  /* 稳定等待已用帧数（超时兜底）*/
 static uint8_t  s_req_chk;   /* 距下次稳定判定的帧数 */
 static uint8_t  s_req_ok;    /* 连续稳定次数 */
 static uint8_t  s_req_cnt;
+
+/* 有效帧监控、稳定判据、空秤、取零延时与重量补偿状态 */
+static uint8_t  s_frame_ok;      /* 1=最近有有效转换帧 */
+static uint16_t s_no_frame_cnt;  /* 连续无效帧调用次数 */
+static uint16_t s_sat_cnt;       /* 饱和/异常帧累计（饱和后保留） */
+static uint8_t  s_stable;        /* 连续稳定标志 */
+static uint8_t  s_stable_ok;     /* 连续满足稳定的次数 */
+static uint8_t  s_stable_chk;    /* 距下次稳定比较的帧计数 */
+static int32_t  s_stable_prev;   /* 上次稳定比较的慢滤波原始码 */
+static uint8_t  s_settled;       /* 定值到达（业务层置位） */
+static uint16_t s_settle_ms;     /* 取零值延时（ms） */
+static uint16_t s_settle_cnt;    /* 延时剩余有效帧数 */
+static int16_t  s_comp_centi;    /* 重量补偿，0.01 g */
 uint8_t g_weigh_raw[5];       /* 诊断用：最近一次 SPI 读到的 5 个原始字节 */
 uint8_t g_weigh_hist[16][5];  /* 诊断用：最近 16 帧原始字节（环形） */
 uint8_t g_weigh_hist_idx;     /* 环形缓冲写入位置 */
@@ -196,6 +215,48 @@ static void weigh_delay_ms(uint32_t ms)
     while ((DWT->CYCCNT - start) < cycles) { }
 }
 
+/* 有效帧判定：丢弃 0 帧（SDO 高阻）与接近满幅的饱和帧 */
+static uint8_t frame_is_valid(int32_t raw)
+{
+    if (raw == 0) return 0;
+    if (raw >= (int32_t)WEIGH_RAW_SAT_LIMIT) return 0;
+    if (raw <= -(int32_t)WEIGH_RAW_SAT_LIMIT) return 0;
+    return 1;
+}
+
+/* 复位连续稳定判据（跳变、校准值变化、上电初始化时调用） */
+static void stable_reset(int32_t slow_raw)
+{
+    s_stable = 0;
+    s_stable_ok = 0;
+    s_stable_chk = 0;
+    s_stable_prev = slow_raw;
+}
+
+/* 连续稳定判据：每 1 s 比较一次慢滤波变化，连续 2 次小于阈值置稳定 */
+static void stable_process(int32_t slow_raw)
+{
+    int32_t per_g = (s_cal.scale_q8 > 0) ? (s_cal.scale_q8 / 256)
+                                         : (int32_t)(WEIGH_DEFAULT_SCALE_Q8 / 256);
+    int32_t band  = per_g * WEIGH_STABLE_BAND_PCT / 100;
+
+    if (++s_stable_chk < WEIGH_STABLE_STEP_N) return;
+
+    int32_t diff = slow_raw - s_stable_prev;
+    if (diff <= band && diff >= -band)
+    {
+        if (s_stable_ok < WEIGH_STABLE_OK_N) s_stable_ok++;
+        if (s_stable_ok >= WEIGH_STABLE_OK_N) s_stable = 1;
+    }
+    else
+    {
+        s_stable_ok = 0; /* 超出带宽即判不稳定，重新计数 */
+        s_stable = 0;
+    }
+    s_stable_prev = slow_raw;
+    s_stable_chk = 0;
+}
+
 /* 空载零点跟踪：仅当慢滤波读数持续贴近零点时，以限速步进修正零点；
  * 小容差 + 限速保证放上小物体不会被误判为空载而把重量“吃掉” */
 static void zero_track(int32_t slow_raw)
@@ -266,9 +327,18 @@ static int32_t ring_trimmed_avg(const int32_t *buf, uint8_t filled, int64_t sum)
 static void request_process(int32_t raw, int32_t slow_raw)
 {
     /* 稳定判定：慢滤波每 1 s 比较一次，连续 2 次变化 < 0.03 g 才开始采样；
-     * 超时兜底直接采样，避免异常噪声时请求永远不完成 */
-    if (s_req_ok < WEIGH_STABLE_OK_N && s_req_wait < WEIGH_STABLE_TIMEOUT)
+     * 超时未稳定判失败，不强行采样（防止误触/坏零点/坏比例） */
+    if (s_req_ok < WEIGH_STABLE_OK_N)
     {
+        if (s_req_wait >= WEIGH_STABLE_TIMEOUT)
+        {
+            s_req = 0;
+            s_req_ok = 0;
+            s_req_chk = 0;
+            s_req_cnt = 0;
+            s_cal_state = WEIGH_CAL_FAIL;
+            return;
+        }
         s_req_wait++;
         if (++s_req_chk >= WEIGH_STABLE_STEP_N)
         {
@@ -281,7 +351,10 @@ static void request_process(int32_t raw, int32_t slow_raw)
             s_req_prev = slow_raw;
             s_req_chk  = 0;
         }
-        if (s_req_ok < WEIGH_STABLE_OK_N && s_req_wait < WEIGH_STABLE_TIMEOUT) return;
+        if (s_req_ok < WEIGH_STABLE_OK_N) return;
+
+        /* 稳定后才进入采样阶段，供 HMI 显示校准进度 */
+        s_cal_state = (s_req == 1) ? WEIGH_CAL_SAMPLE_ZERO : WEIGH_CAL_SAMPLE_SPAN;
     }
 
     s_req_buf[s_req_cnt++] = raw;
@@ -294,6 +367,7 @@ static void request_process(int32_t raw, int32_t slow_raw)
         s_cal.zero = avg;
         s_zero_valid = 1;
         s_req_done = 1;
+        s_cal_state = WEIGH_CAL_OK;
     }
     else
     {
@@ -306,6 +380,12 @@ static void request_process(int32_t raw, int32_t slow_raw)
             s_cal.magic    = WEIGH_CAL_MAGIC;
             s_ready        = 1;
             s_req_done     = 1;
+            s_cal_state    = WEIGH_CAL_OK;
+        }
+        else
+        {
+            /* 比例非法：保留原校准值，状态置失败提示重试 */
+            s_cal_state = WEIGH_CAL_FAIL;
         }
     }
     s_req = 0;
@@ -313,6 +393,7 @@ static void request_process(int32_t raw, int32_t slow_raw)
     s_req_chk = 0;
     s_req_cnt = 0;
     s_track_cnt = 0; /* 零点/比例刚变化，重新计稳定时间 */
+    stable_reset(slow_raw);
 }
 
 /* 注意：weigh_init() 由 head_init() 在调度器启动前调用，此时 osDelay() 不会真正
@@ -338,6 +419,17 @@ void weigh_init(const weigh_cal_t *cal)
     s_req_chk = 0;
     s_req_ok = 0;
     s_req_cnt = 0;
+    s_cal_state = WEIGH_CAL_IDLE;
+    s_self_test = 0;
+    s_frame_ok = 0;
+    s_no_frame_cnt = 0;
+    s_sat_cnt = 0;
+    s_stable = 0;
+    s_stable_ok = 0;
+    s_stable_chk = 0;
+    s_stable_prev = 0;
+    s_settled = 0;
+    s_settle_cnt = 0;
     s_cal = (weigh_cal_t){0};
     s_ready = 0;
     s_zero_valid = 0;
@@ -407,6 +499,17 @@ void weigh_init(const weigh_cal_t *cal)
 
     weigh_delay_ms(20); /* 等第一次转换完成，避免首个采样读到 SDO 高阻 */
     g_weigh_stage = 12;
+
+    /* 上电自检结果：SPI 调用失败、GAIN 回读、写读通路校验；仅记录标志不阻塞启动 */
+    if (g_weigh_err != 0)                          s_self_test |= WEIGH_ST_SPI_ERR;
+    if (g_weigh_chk[4] != 0x02000000U)             s_self_test |= WEIGH_ST_GAIN;
+    if (g_weigh_chk[6] != 0x12345678U)             s_self_test |= WEIGH_ST_TARG;
+}
+
+void weigh_cs_idle(void)
+{
+    /* CS# 空闲高电平，安全关断/复位时保证称重 ADC 未被选中 */
+    HAL_GPIO_WritePin(BOARD_ADC_PORT, BOARD_ADC_CS_PIN, GPIO_PIN_SET);
 }
 
 int32_t weigh_read_raw(void)
@@ -414,8 +517,16 @@ int32_t weigh_read_raw(void)
     int32_t raw = cs5551_read_frame();
 
     /* 50 Hz 码率下 20 ms 才出一帧，而任务 10 ms 读一次，转换期间 SDO 为高阻、
-     * 被 R27 下拉读成 0：丢弃无效帧，只把有效转换结果送入滤波与平均 */
-    if (raw == 0) return s_last_raw;
+     * 被 R27 下拉读成 0；另外满幅饱和帧也判无效：丢弃并监控连续无帧超时 */
+    if (!frame_is_valid(raw))
+    {
+        if (raw != 0) s_sat_cnt++;
+        if (s_no_frame_cnt < 0xFFFFU) s_no_frame_cnt++;
+        if (s_no_frame_cnt > WEIGH_NO_FRAME_MAX) s_frame_ok = 0;
+        return s_last_raw;
+    }
+    s_no_frame_cnt = 0;
+    s_frame_ok = 1;
 
     if (s_filled < WEIGH_FILTER_M)
     {
@@ -442,6 +553,7 @@ int32_t weigh_read_raw(void)
         s_slow_idx    = 0;
         s_jump_cnt    = 0;
         s_track_cnt   = 0;
+        stable_reset(raw);
     }
     else
     {
@@ -459,6 +571,7 @@ int32_t weigh_read_raw(void)
                 s_slow_idx    = 0;
                 s_jump_cnt    = 0;
                 s_track_cnt   = 0; /* 大跳变后重新计时，避免把装卸瞬间当稳态 */
+                stable_reset(raw);
             }
         }
         else
@@ -478,41 +591,77 @@ int32_t weigh_read_raw(void)
         s_zero_valid = 1;
     }
 
+    /* 连续稳定判据（对外 WF_STABLE，供校准/定值/放料判断） */
+    stable_process(s_slow_raw);
+
     /* 去皮/标定请求：先等待读数稳定，再采样去极值平均 */
     if (s_req) request_process(raw, s_slow_raw);
 
-    /* 空载自动跟踪零点：已标定、无去皮/标定请求且处于空载待机时生效 */
-    if (s_ready && s_track_enable && !s_req) zero_track(s_slow_raw);
+    /* 空载自动跟踪零点：已标定、无校准请求且取零延时结束后生效 */
+    if (s_ready && s_track_enable && !s_req)
+    {
+        if (s_settle_cnt > 0U)
+        {
+            s_settle_cnt--; /* 取零值延时倒计时 */
+            s_track_cnt = 0;
+        }
+        else
+        {
+            zero_track(s_slow_raw);
+        }
+    }
 
     return s_last_raw;
 }
 
-/* 原始码 → 0.1 g；未标定时用临时比例，负值按 0 处理 */
-static int16_t raw_to_g01(int32_t raw)
+/* 原始码 → 0.01 g 有符号重量（含重量补偿）；未标定时用临时比例 */
+static int32_t raw_to_centi(int32_t raw)
 {
     if (s_filled == 0) return 0;
 
-    /* 未标定时用临时比例，让 HMI 标定前也能看到传感器读数变化；
-     * 自动称重是否按重量判断仍由 weigh_ready() 决定 */
     int32_t scale_q8 = s_ready ? s_cal.scale_q8 : (int32_t)WEIGH_DEFAULT_SCALE_Q8;
 
-    /* (raw - zero) / scale_per_gram × 10 → 0.1 g；Q8 比例，int64 防溢出 */
-    int64_t delta = (int64_t)(raw - s_cal.zero);
-    int64_t g01   = (delta * 10 * 256) / scale_q8;
+    /* (raw - zero) / scale_per_gram × 100 → 0.01 g；Q8 比例，int64 防溢出 */
+    int64_t delta = (int64_t)raw - (int64_t)s_cal.zero;
+    int64_t g001  = (delta * 100 * 256) / scale_q8;
+    g001 += s_comp_centi; /* 重量补偿（0.01 g 域） */
 
-    if (g01 > 32767) g01 = 32767;
-    if (g01 < 0)     g01 = 0; /* 空载噪声可能算成小幅负值，显示上按 0 处理 */
+    if (g001 > 2147483647LL) g001 = 2147483647LL;
+    if (g001 < -2147483647LL) g001 = -2147483647LL;
+    return (int32_t)g001;
+}
+
+/* 0.01 g → 0.1 g 四舍五入并饱和到 int16 */
+static int16_t centi_to_g01(int32_t centi)
+{
+    int32_t g01 = (centi >= 0) ? (centi + 5) / 10 : (centi - 5) / 10;
+
+    if (g01 > 32767)  g01 = 32767;
+    if (g01 < -32767) g01 = -32767;
     return (int16_t)g01;
 }
 
 int16_t weigh_grams(void)
 {
-    return raw_to_g01(s_last_raw); /* 快滤波：供状态机控制使用 */
+    int16_t v = centi_to_g01(raw_to_centi(s_last_raw)); /* 快滤波，兼容旧 HMI */
+    return (v < 0) ? 0 : v; /* 空载噪声负值按 0 显示 */
+}
+
+int16_t weigh_grams_signed(void)
+{
+    return centi_to_g01(raw_to_centi(s_last_raw)); /* 有符号，供状态机判定 */
+}
+
+int32_t weigh_centi_grams(void)
+{
+    return raw_to_centi(s_last_raw); /* 0.01 g 高精度，含补偿 */
 }
 
 int16_t weigh_grams_stable(void)
 {
-    return raw_to_g01(s_slow_filled ? s_slow_raw : s_last_raw); /* 慢滤波：供 HMI 显示 */
+    /* 慢滤波：供 HMI 显示；负值按 0 处理保持旧行为 */
+    int16_t v = centi_to_g01(raw_to_centi(s_slow_filled ? s_slow_raw : s_last_raw));
+    return (v < 0) ? 0 : v;
 }
 
 uint8_t weigh_ready(void)
@@ -520,14 +669,84 @@ uint8_t weigh_ready(void)
     return s_ready;
 }
 
+uint16_t weigh_flags(void)
+{
+    uint16_t f = 0;
+
+    if (s_stable)      f |= WF_STABLE;
+    if (s_zero_valid)  f |= WF_ZERO_VALID;
+    if (s_settled)     f |= WF_SETTLED;
+    if (s_ready)       f |= WF_CALIBRATED;
+    if (s_frame_ok)    f |= WF_FRAME_OK;
+    if (s_req)         f |= WF_CAL_BUSY;
+    if (s_ready && s_track_enable && !s_req && s_settle_cnt == 0U) f |= WF_TRACKING;
+
+    /* 空秤判定：零点有效且慢滤波偏差在 ±1 g 内 */
+    if (s_zero_valid && s_slow_filled > 0U)
+    {
+        int32_t per_g = (s_cal.scale_q8 > 0) ? (s_cal.scale_q8 / 256)
+                                             : (int32_t)(WEIGH_DEFAULT_SCALE_Q8 / 256);
+        int32_t diff  = s_slow_raw - s_cal.zero;
+        if (diff <= per_g && diff >= -per_g) f |= WF_EMPTY;
+    }
+    return f;
+}
+
+uint8_t weigh_cal_state(void)
+{
+    return s_cal_state;
+}
+
+uint8_t weigh_self_test(void)
+{
+    uint8_t st = s_self_test;
+
+    if (!s_frame_ok && (s_no_frame_cnt > WEIGH_NO_FRAME_MAX)) st |= WEIGH_ST_NO_FRAME;
+    if (s_sat_cnt > 0U)                                       st |= WEIGH_ST_SAT;
+    return st;
+}
+
+void weigh_set_compensation(int16_t comp_centi)
+{
+    s_comp_centi = comp_centi;
+}
+
+void weigh_settled_set(uint8_t on)
+{
+    s_settled = on ? 1 : 0;
+}
+
 void weigh_zero_track_set(uint8_t enable)
 {
-    if (!enable) s_track_cnt = 0; /* 暂停即清零，恢复后需重新稳定 3 s */
-    s_track_enable = enable ? 1 : 0;
+    if (enable)
+    {
+        if (!s_track_enable)
+        {
+            /* 由关到开：按参数中的取零值延时换算有效帧数，先稳定再跟踪 */
+            uint16_t frames = (uint16_t)((s_settle_ms + WEIGH_SETTLE_FRAME_MS - 1U) /
+                                         WEIGH_SETTLE_FRAME_MS);
+            s_settle_cnt = frames;
+            s_track_cnt = 0;
+        }
+        s_track_enable = 1;
+    }
+    else
+    {
+        s_track_enable = 0;
+        s_track_cnt = 0;
+        s_settle_cnt = 0;
+    }
+}
+
+void weigh_zero_settle_set(uint16_t ms)
+{
+    s_settle_ms = ms;
 }
 
 void weigh_tare(void)
 {
+    if (s_req) return; /* 上一次去皮/标定未结束时拒绝重复请求 */
+
     /* 延迟执行：等待读数稳定后采样去极值平均，再更新零点 */
     s_req_prev = s_slow_raw;
     s_req_wait = 0;
@@ -535,12 +754,14 @@ void weigh_tare(void)
     s_req_ok = 0;
     s_req_cnt = 0;
     s_track_cnt = 0;
+    s_cal_state = WEIGH_CAL_WAIT_ZERO;
     s_req     = 1;
 }
 
 void weigh_calibrate(uint16_t ref_g01)
 {
     if (ref_g01 == 0) return;
+    if (s_req) return; /* 校准进行中拒绝重复请求 */
 
     /* 延迟执行：等待读数稳定后采样去极值平均，再算比例 */
     s_req_ref = ref_g01;
@@ -550,7 +771,18 @@ void weigh_calibrate(uint16_t ref_g01)
     s_req_ok = 0;
     s_req_cnt = 0;
     s_track_cnt = 0;
+    s_cal_state = WEIGH_CAL_WAIT_SPAN;
     s_req     = 2;
+}
+
+void weigh_cal_cancel(void)
+{
+    /* 取消未完成的请求：不改动已保存的零点/比例 */
+    s_req = 0;
+    s_req_ok = 0;
+    s_req_chk = 0;
+    s_req_cnt = 0;
+    s_cal_state = WEIGH_CAL_IDLE;
 }
 
 uint8_t weigh_apply_done(void)
