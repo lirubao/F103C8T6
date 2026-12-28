@@ -107,15 +107,17 @@ static void door_write(uint16_t ina_pin, uint16_t inb_pin, uint8_t on)
 static uint16_t status_word(void)
 {
     uint16_t st = 0;
+    uint16_t biz = s_status_cb ? s_status_cb() : 0; /* 业务状态位（双工艺扩展） */
 
     if (s_run)                                  st |= ST_RUN;
-    if (s_alarm == ALARM_NONE && !s_run)        st |= ST_READY;
+    /* 扩展命令路径不维护 s_run，需结合业务状态避免与 ST_RUN/ST_PWM/ST_ALARM 同时出现 */
+    if (s_alarm == ALARM_NONE && !s_run &&
+        !(biz & (ST_RUN | ST_ALARM | ST_PWM)))  st |= ST_READY;
     if (s_alarm != ALARM_NONE)                  st |= ST_ALARM;
     if (pwm_is_on())                            st |= ST_PWM;
     if (s_params_hooks && s_params_hooks->is_dirty && s_params_hooks->is_dirty())
                                                 st |= ST_DIRTY;
-    if (s_status_cb)                            st |= s_status_cb(); /* 业务状态位 */
-
+    st |= biz;
     return st;
 }
 

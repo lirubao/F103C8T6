@@ -2,9 +2,9 @@
  * @file  mode.c
  * @brief 双工艺公共层：扩展寄存器映射、命令握手、通信故障安全
  *
- * 寄存器分区见 mb_map.h；当前阶段扩展参数与配方为 RAM 运行副本（默认值见
- * mode_defaults），后续模式/配方阶段再接入 Flash 存储。设备类型、串口编码、
- * 通信策略/超时由 params 持久化。
+ * 寄存器分区见 mb_map.h；多头参数与 8 组配方已由 mode_multihead.c 接入 Flash
+ * 双备份（0x0800E800/0x0800EC00），螺旋参数与 20 组配方仍为 RAM 运行副本
+ * （阶段 5 接入 Flash）。设备类型、串口编码、通信策略/超时由 params 持久化。
  */
 #include <string.h>
 #include "stm32f1xx_hal.h"
@@ -12,6 +12,7 @@
 #include "mb_map.h"
 #include "params.h"
 #include "mode.h"
+#include "mode_multihead.h"
 #include "head.h"
 #include "safety.h"
 #include "weigh.h"
@@ -55,7 +56,7 @@ static uint16_t s_addr_cfg;   /* 0=跟随拨码，1~247=强制站号 */
 
 static uint8_t running(void)
 {
-    return (head_status() & ST_RUN) ? 1U : 0U;
+    return (head_status() & (ST_RUN | ST_PWM)) ? 1U : 0U;
 }
 
 static uint8_t cal_busy(void)
@@ -386,6 +387,8 @@ static uint16_t mode_status_full(void)
     if (wf & WF_ZERO_VALID) st |= STF_ZERO_DONE;
     if (wf & WF_SETTLED)    st |= STF_SETTLED;
     if (modbus_link_ok())   st |= STF_COMM_OK;
+    if (params_device_type() == 0U && mode_multihead_can_online())
+        st |= STF_CAN_ONLINE;
     return st;
 }
 
@@ -398,6 +401,7 @@ static uint16_t mode_fault_code(void)
     if (s_link_fault) return 6;
     if (alarm == 3U) return 3;
     if (wf & (WEIGH_ST_SPI_ERR | WEIGH_ST_NO_FRAME | WEIGH_ST_SAT)) return 2;
+    if (params_device_type() == 0U && mode_multihead_can_fault()) return 7; /* CAN 掉线停机 */
     if (head_status() & ST_ALARM) return 5; /* 加料/放料超时归类无料 */
     return 0;
 }
@@ -411,6 +415,7 @@ static uint16_t mode_fault_bits(void)
     if (code == 3) f |= (1u << 1);
     if (code == 5) f |= (1u << 3);
     if (code == 6) f |= (1u << 4);
+    if (code == 7) f |= (1u << 5);
     if (code == 12) f |= (1u << 8);
     if (s_link_fault) f |= (1u << 4);
     return f;
@@ -657,13 +662,25 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
         *res = MB_RES_OK;
         return 0;
 
-    case MB_CMD_SAVE:
-        *res = params_save() ? MB_RES_FLASH_FAIL : MB_RES_OK;
+    case MB_CMD_CLEAR_MAT:
+        if (type != 0U) { *res = MB_RES_OTHER; return 0; } /* 螺旋清料待阶段 5 */
+        mode_multihead_clear_material();
+        *res = MB_RES_OK;
         return 0;
+
+    case MB_CMD_SAVE:
+    {
+        uint8_t fail = params_save();
+        if (type == 0U) fail |= mode_multihead_save_flash();
+        *res = fail ? MB_RES_FLASH_FAIL : MB_RES_OK;
+        return 0;
+    }
 
     case MB_CMD_DEFAULT:
         params_restore_default();
         mode_defaults();
+        recipe_defaults();
+        mode_multihead_on_defaults();
         *res = MB_RES_OK;
         return 0;
 
@@ -682,15 +699,18 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
         if (s_target_type > 1U) { *res = MB_RES_RANGE; return 0x03; }
         if (cal_busy()) { *res = MB_RES_BUSY; return 0x06; }
         if (type == s_target_type) { *res = MB_RES_OK; return 0; }
-        /* 先安全关断所有输出，再切换并持久化，失败回滚原模式 */
+        /* 先停止当前状态机并安全关断所有输出，再切换并持久化，失败回滚原模式 */
+        head_stop();
         safety_off_all();
         params_set_device_type((uint8_t)s_target_type);
         if (params_save() != 0)
         {
             params_set_device_type((uint8_t)type);
+            mode_multihead_mode_changed();
             *res = MB_RES_FLASH_FAIL;
             return 0;
         }
+        mode_multihead_mode_changed();
         *res = MB_RES_OK;
         return 0;
     }
@@ -707,10 +727,13 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
             return 0x03;
         }
         copy_recipe_to_params(recipe);
+        if (type == 0U) mode_multihead_sync_outputs();
         if (addr == MB_CMD_APPLY_RECIPE)
         {
             params_set_current_recipe((uint8_t)recipe);
-            if (params_save() != 0) { *res = MB_RES_FLASH_FAIL; return 0; }
+            uint8_t fail = params_save();
+            if (type == 0U) fail |= mode_multihead_save_flash();
+            if (fail) { *res = MB_RES_FLASH_FAIL; return 0; }
         }
         *res = MB_RES_OK;
         return 0;
@@ -726,11 +749,38 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
             return 0x03;
         }
         copy_params_to_recipe(s_target_recipe);
+        if (type == 0U && mode_multihead_save_flash() != 0)
+        {
+            *res = MB_RES_FLASH_FAIL;
+            return 0;
+        }
         *res = MB_RES_OK;
         return 0;
     }
 
-    /* 多头/螺旋专属指令：协议层已做模式匹配检查，功能待对应阶段实现 */
+    /* 多头专属指令（0x50~0x57），模式校验已在 ext_check 完成 */
+    case MB_CMD_SINGLE_DISCH:
+        mode_multihead_discharge_single(s_target_head);
+        *res = MB_RES_OK;
+        return 0;
+    case MB_CMD_ALL_DISCH:
+        mode_multihead_discharge_all();
+        *res = MB_RES_OK;
+        return 0;
+    case MB_CMD_GROUP_DISCH:
+        mode_multihead_discharge_group(mode_mh_param_get(MH_GROUP_MASK));
+        *res = MB_RES_OK;
+        return 0;
+    case MB_CMD_LOOP_TOGGLE:
+    case MB_CMD_GLOOP_TOGGLE:
+    case MB_CMD_SEQ_TOGGLE:
+    case MB_CMD_LINKTEST_TOGGLE:
+    case MB_CMD_EMPTYRUN_TOGGLE:
+        mode_multihead_toggle(addr);
+        *res = MB_RES_OK;
+        return 0;
+
+    /* 螺旋专属指令：待阶段 5 实现 */
     default:
         *res = MB_RES_OTHER;
         return 0;
@@ -809,7 +859,8 @@ static uint8_t ext_read(uint16_t addr, uint16_t *val)
     }
     if (addr >= MB_REG_MH_BASE && addr < (MB_REG_MH_BASE + MB_REG_MH_COUNT))
     {
-        *val = s_mh[addr - MB_REG_MH_BASE];
+        uint16_t off = (uint16_t)(addr - MB_REG_MH_BASE);
+        if (!mode_multihead_read_mh(off, val)) *val = s_mh[off];
         return 0;
     }
     if (addr >= MB_REG_NODE_BASE && addr < (MB_REG_NODE_BASE + MB_REG_NODE_COUNT))
@@ -883,6 +934,7 @@ static uint8_t ext_write(uint16_t addr, uint16_t val)
     if (addr >= MB_REG_MH_BASE && addr < (MB_REG_MH_BASE + MB_REG_MH_COUNT))
     {
         s_mh[addr - MB_REG_MH_BASE] = val;
+        mode_multihead_sync_outputs(); /* 频率/占空比立即跟随新参数（运行中已被拒绝写） */
         return 0;
     }
     if (addr >= MB_REG_NODE_BASE && addr < (MB_REG_NODE_BASE + MB_REG_NODE_COUNT))
@@ -952,9 +1004,43 @@ void mode_init(void)
     s_link_fault = 0;
     s_addr_cfg = 0;
     modbus_register_ext(&s_ext_hooks);
+    mode_multihead_init(); /* Flash 多头参数/配方加载 + CAN 初始化（无记录保持默认值） */
 }
 
 uint16_t mode_device_type(void)
 {
     return params_device_type();
 }
+
+uint16_t mode_mh_param_get(uint16_t off)
+{
+    return (off < MODE_MAX_MH) ? s_mh[off] : 0U;
+}
+
+void mode_mh_param_set(uint16_t off, uint16_t val)
+{
+    if (off < MODE_MAX_MH) s_mh[off] = val;
+}
+
+uint16_t mode_node_reg_get(uint16_t idx)
+{
+    return (idx < MODE_MAX_NODES) ? s_nodes[idx] : 0U;
+}
+
+void mode_node_reg_set(uint16_t idx, uint16_t val)
+{
+    if (idx < MODE_MAX_NODES) s_nodes[idx] = val;
+}
+
+uint16_t mode_mh_recipe_get(uint16_t idx)
+{
+    return (idx < MODE_MH_RECIPE) ? s_mh_recipe[idx] : 0U;
+}
+
+void mode_mh_recipe_set(uint16_t idx, uint16_t val)
+{
+    if (idx < MODE_MH_RECIPE) s_mh_recipe[idx] = val;
+}
+
+uint16_t mode_target_head(void) { return s_target_head; }
+uint16_t mode_target_group(void) { return s_target_group; }
