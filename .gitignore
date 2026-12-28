@@ -11,3 +11,20 @@ MXTmpFiles/
 # 台面工具的本地标定数据（与具体传感器相关，不入库）
 tools/weigh_cal.json
 __pycache__/
+
+# 构建产物与二进制（不入库）
+build/
+.screenshots/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.pdf
+
+# 临时/备份/工具缓存（不入库）
+*.tmp
+*.bak
+~$*
+.memsearch/
