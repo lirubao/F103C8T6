@@ -21,64 +21,44 @@
 #include "weigh.h"
 #include "mode.h"
 #include "mode_multihead.h"
+#include "mode_screw.h"
 
 #define HEAD_TICK_MS 10
 
 void head_start(void)
 {
     if (mode_device_type() == 0U) mode_multihead_start();
+    else (void)mode_screw_start();
 }
 
 void head_stop(void)
 {
-    if (mode_device_type() == 0U)
-    {
-        mode_multihead_stop();
-    }
-    else
-    {
-        /* 螺旋模式状态机待阶段 5 实现：先保证输出安全关闭 */
-        pwm_enable(0);
-        gate_all_off();
-    }
+    if (mode_device_type() == 0U) mode_multihead_stop();
+    else mode_screw_stop();
 }
 
 void head_force_stop(void)
 {
-    if (mode_device_type() == 0U)
-    {
-        mode_multihead_force_stop();
-    }
-    else
-    {
-        pwm_enable(0);
-        gate_all_off();
-    }
+    if (mode_device_type() == 0U) mode_multihead_force_stop();
+    else mode_screw_force_stop();
 }
 
 void head_reset(void)
 {
-    if (mode_device_type() == 0U)
-    {
-        mode_multihead_reset();
-    }
-    else
-    {
-        buzzer_set(0);
-        pwm_enable(0);
-        gate_all_off();
-    }
+    if (mode_device_type() == 0U) mode_multihead_reset();
+    else mode_screw_reset();
 }
 
 void head_discharge(void)
 {
     if (mode_device_type() == 0U) mode_multihead_manual_discharge();
+    else mode_screw_manual_unload();
 }
 
 uint16_t head_status(void)
 {
     if (mode_device_type() == 0U) return mode_multihead_status();
-    return 0U;
+    return mode_screw_status();
 }
 
 static void head_task(void *argument)
@@ -118,7 +98,9 @@ static void head_task(void *argument)
         }
         else
         {
-            weigh_zero_track_set(1U);
+            mode_screw_tick();
+            /* 螺旋模式同样仅空载待机时允许零点跟踪 */
+            weigh_zero_track_set(mode_screw_is_idle());
         }
         osDelay(HEAD_TICK_MS);
     }
@@ -165,6 +147,7 @@ void head_init(void)
     weigh_zero_settle_set(g_params.settle_ms);
     weigh_set_compensation((int16_t)g_params.weight_comp);
     if (mode_device_type() == 0U) mode_multihead_sync_outputs();
+    else screw_out_all_off(); /* 螺旋模式上电输出安全关闭 */
 
     modbus_register_actions(&s_actions);
     modbus_set_status(head_status);

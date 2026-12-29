@@ -13,6 +13,7 @@
 #include "params.h"
 #include "mode.h"
 #include "mode_multihead.h"
+#include "mode_screw.h"
 #include "head.h"
 #include "safety.h"
 #include "weigh.h"
@@ -27,8 +28,8 @@
 #define MODE_MH_RECIPE    (MB_REG_MH_RECIPE_NUM * MB_REG_MH_RECIPE_LEN)
 #define RECIPE_MARKER     0xA55AU
 #define RECIPE_VER        0x0100U
-#define FW_VER_MAIN       0x0102U /* 双工艺扩展版本 */
-#define FW_VER_BUILD      0x0002U
+#define FW_VER_MAIN       0x0103U /* 双工艺扩展版本（阶段5螺旋工艺） */
+#define FW_VER_BUILD      0x0003U
 #define PROTO_VER         0x0200U
 
 /* 运行副本：多头参数 / 螺旋参数 / CAN 节点 / 配方库 */
@@ -627,9 +628,15 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
     {
     case MB_CMD_START:
         if (cal_busy()) { *res = MB_RES_BUSY; return 0; }
-        if (type != 0U) { *res = MB_RES_OTHER; return 0; } /* 模式 1 待阶段 5 实现 */
-        head_start();
-        *res = MB_RES_OK;
+        if (type == 0U)
+        {
+            head_start();
+            *res = MB_RES_OK;
+        }
+        else
+        {
+            *res = mode_screw_start(); /* 螺旋：返回实际结果码 */
+        }
         return 0;
 
     case MB_CMD_STOP:
@@ -670,8 +677,8 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
         return 0;
 
     case MB_CMD_CLEAR_MAT:
-        if (type != 0U) { *res = MB_RES_OTHER; return 0; } /* 螺旋清料待阶段 5 */
-        mode_multihead_clear_material();
+        if (type == 0U) mode_multihead_clear_material();
+        else mode_screw_clear_material();
         *res = MB_RES_OK;
         return 0;
 
@@ -679,6 +686,7 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
     {
         uint8_t fail = params_save();
         if (type == 0U) fail |= mode_multihead_save_flash();
+        else fail |= mode_screw_save_flash();
         *res = fail ? MB_RES_FLASH_FAIL : MB_RES_OK;
         return 0;
     }
@@ -688,6 +696,7 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
         mode_defaults();
         recipe_defaults();
         mode_multihead_on_defaults();
+        mode_screw_on_defaults();
         *res = MB_RES_OK;
         return 0;
 
@@ -714,10 +723,12 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
         {
             params_set_device_type((uint8_t)type);
             mode_multihead_mode_changed();
+            mode_screw_mode_changed();
             *res = MB_RES_FLASH_FAIL;
             return 0;
         }
         mode_multihead_mode_changed();
+        mode_screw_mode_changed();
         *res = MB_RES_OK;
         return 0;
     }
@@ -740,6 +751,7 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
             params_set_current_recipe((uint8_t)recipe);
             uint8_t fail = params_save();
             if (type == 0U) fail |= mode_multihead_save_flash();
+            else fail |= mode_screw_save_flash();
             if (fail) { *res = MB_RES_FLASH_FAIL; return 0; }
         }
         *res = MB_RES_OK;
@@ -757,6 +769,11 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
         }
         copy_params_to_recipe(s_target_recipe);
         if (type == 0U && mode_multihead_save_flash() != 0)
+        {
+            *res = MB_RES_FLASH_FAIL;
+            return 0;
+        }
+        if (type == 1U && mode_screw_save_flash() != 0)
         {
             *res = MB_RES_FLASH_FAIL;
             return 0;
@@ -800,7 +817,34 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
         *res = MB_RES_OK;
         return 0;
 
-    /* 螺旋专属指令：待阶段 5 实现 */
+    /* 螺旋专属指令（0x58~0x5E），模式校验已在 ext_check 完成 */
+    case MB_CMD_FEED:
+        mode_screw_feed_toggle();
+        *res = MB_RES_OK;
+        return 0;
+    case MB_CMD_STIR_TOGGLE:
+        mode_screw_stir_toggle();
+        *res = MB_RES_OK;
+        return 0;
+    case MB_CMD_SET_CONFIRM:
+        *res = mode_screw_set_confirm();
+        return 0;
+    case MB_CMD_MAN_CLAMP:
+        mode_screw_manual_clamp();
+        *res = MB_RES_OK;
+        return 0;
+    case MB_CMD_MAN_RELEASE:
+        mode_screw_manual_release();
+        *res = MB_RES_OK;
+        return 0;
+    case MB_CMD_MAN_UNLOAD:
+        mode_screw_manual_unload();
+        *res = MB_RES_OK;
+        return 0;
+    case MB_CMD_AUTOFEED_TOGGLE:
+        mode_screw_autofeed_toggle();
+        *res = MB_RES_OK;
+        return 0;
     default:
         *res = MB_RES_OTHER;
         return 0;
@@ -890,7 +934,8 @@ static uint8_t ext_read(uint16_t addr, uint16_t *val)
     }
     if (addr >= MB_REG_SC_BASE && addr < (MB_REG_SC_BASE + MB_REG_SC_COUNT))
     {
-        *val = s_sc[addr - MB_REG_SC_BASE];
+        uint16_t off = (uint16_t)(addr - MB_REG_SC_BASE);
+        if (!mode_screw_read_sc(off, val)) *val = s_sc[off];
         return 0;
     }
     if (addr >= MB_REG_SC_RECIPE_BASE && addr < MB_REG_MH_RECIPE_BASE)
@@ -966,7 +1011,9 @@ static uint8_t ext_write(uint16_t addr, uint16_t val)
     }
     if (addr >= MB_REG_SC_BASE && addr < (MB_REG_SC_BASE + MB_REG_SC_COUNT))
     {
-        s_sc[addr - MB_REG_SC_BASE] = val;
+        uint16_t off = (uint16_t)(addr - MB_REG_SC_BASE);
+        s_sc[off] = val;
+        mode_screw_param_written(off, val);
         return 0;
     }
     if (addr >= MB_REG_SC_RECIPE_BASE && addr < MB_REG_MH_RECIPE_BASE)
@@ -1027,6 +1074,7 @@ void mode_init(void)
     s_addr_cfg = 0;
     modbus_register_ext(&s_ext_hooks);
     mode_multihead_init(); /* Flash 多头参数/配方加载 + CAN 初始化（无记录保持默认值） */
+    mode_screw_init();     /* Flash 螺旋参数/20 组配方加载（无记录保持默认值） */
 }
 
 uint16_t mode_device_type(void)
@@ -1062,6 +1110,26 @@ uint16_t mode_mh_recipe_get(uint16_t idx)
 void mode_mh_recipe_set(uint16_t idx, uint16_t val)
 {
     if (idx < MODE_MH_RECIPE) s_mh_recipe[idx] = val;
+}
+
+uint16_t mode_sc_param_get(uint16_t off)
+{
+    return (off < MODE_MAX_SC) ? s_sc[off] : 0U;
+}
+
+void mode_sc_param_set(uint16_t off, uint16_t val)
+{
+    if (off < MODE_MAX_SC) s_sc[off] = val;
+}
+
+uint16_t mode_sc_recipe_get(uint16_t idx)
+{
+    return (idx < MODE_MAX_RECIPE) ? s_sc_recipe[idx] : 0U;
+}
+
+void mode_sc_recipe_set(uint16_t idx, uint16_t val)
+{
+    if (idx < MODE_MAX_RECIPE) s_sc_recipe[idx] = val;
 }
 
 uint16_t mode_target_head(void) { return s_target_head; }
