@@ -110,8 +110,8 @@
 #define MH_SUB_STOP_DELAY      0x0AU /* 补料停振延时 ms */
 #define MH_SUB_VIB_TIME        0x0BU /* 补料振动时间 ms */
 #define MH_DISCH_MODE          0x0CU /* 放料方式 0~6 */
-#define MH_GROUP_CUR           0x0DU /* 当前编组号 */
-#define MH_GROUP_MASK          0x0EU /* 编组使能掩码 */
+#define MH_GROUP_CUR           0x0DU /* 当前编组号 0~7，写入时从组表装载掩码 */
+#define MH_GROUP_MASK          0x0EU /* 当前编组使能掩码，16位 bit0=头1..bit15=头16 */
 #define MH_GROUP_BAGS          0x0FU /* 组内目标包数 */
 #define MH_JAM_WEIGHT          0x10U /* 堵料阈值 0.1g */
 #define MH_JAM_TIME            0x11U /* 堵料判定时间 ms */
@@ -145,6 +145,12 @@
 #define MH_ONLINE_NUM          0x2DU /* 在线节点数（只读） */
 #define MH_RESULT_WEIGHT       0x2EU /* 本次放料结果重量（只读） */
 #define MH_LAST_DEV            0x2FU /* 上次放料偏差（只读） */
+
+/* 8 组称头成员掩码表（偏移 0x30~0x37，对应寄存器 0x00B0~0x00B7）
+ * 每组 16 位：bit0=1号头…bit15=16号头；写当前组项会同步 MH_GROUP_MASK，
+ * 整组循环在 MH_GROUP_BAGS 达到后自动切换到下一个非空且含在线头的组。 */
+#define MH_GROUP_TABLE_BASE    0x30U
+#define MH_GROUP_TABLE_NUM     8U
 
 /* ── CAN 节点数据区 0x00C0~0x00FF（16 节点 × 4 寄存器） ───── */
 #define MB_REG_NODE_BASE       0x00C0U

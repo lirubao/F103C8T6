@@ -43,6 +43,19 @@ void head_stop(void)
     }
 }
 
+void head_force_stop(void)
+{
+    if (mode_device_type() == 0U)
+    {
+        mode_multihead_force_stop();
+    }
+    else
+    {
+        pwm_enable(0);
+        gate_all_off();
+    }
+}
+
 void head_reset(void)
 {
     if (mode_device_type() == 0U)

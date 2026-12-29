@@ -12,6 +12,8 @@
 #include "wdg.h"
 #include "weigh.h"
 #include "params.h"
+#include "mode.h"
+#include "mode_multihead.h"
 
 /* 新存储布局：系统参数双备份各占 1 页（1 KB） */
 #define PARAMS_FLASH_A       0x0800E000U
@@ -292,7 +294,13 @@ uint8_t params_save(void)
  * ═══════════════════════════════════════════════════════════════════ */
 
 static uint8_t  hk_is_dirty(void)            { return g_params_dirty; }
-static uint8_t  hk_do_save(void)             { return params_save(); }
+static uint8_t  hk_do_save(void)
+{
+    /* 旧 HMI 线圈 7 保存时同时保存多头参数/配方，避免扩展数据丢失 */
+    uint8_t fail = params_save();
+    if (mode_device_type() == 0U) fail |= mode_multihead_save_flash();
+    return fail;
+}
 static void     hk_restore_default(void)     { params_restore_default(); }
 
 static uint16_t hk_param_read(uint16_t addr)

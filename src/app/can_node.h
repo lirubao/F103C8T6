@@ -28,6 +28,7 @@
 #define CAN_CMD_DISCH_HEAD  0x0003U /* 单头放料，arg=节点号 1~16 */
 #define CAN_CMD_DISCH_ALL   0x0004U /* 全部放料 */
 #define CAN_CMD_DISCH_GROUP 0x0005U /* 编组放料，arg=头位图 bit0..15 */
+#define CAN_CMD_SET_GROUP   0x0006U /* 切换当前编组，arg=组号 0~7 */
 
 typedef struct
 {

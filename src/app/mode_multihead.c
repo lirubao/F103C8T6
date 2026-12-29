@@ -117,6 +117,54 @@ static uint32_t mh_now(void)
     return HAL_GetTick();
 }
 
+/* 读取指定编组的称头掩码；越界回退当前掩码 */
+static uint16_t mh_group_table(uint8_t idx)
+{
+    if (idx >= MH_GROUP_TABLE_NUM) return mh_p(MH_GROUP_MASK);
+    return mode_mh_param_get((uint16_t)(MH_GROUP_TABLE_BASE + idx));
+}
+
+/* 本地切换当前编组：同步 MH_GROUP_CUR 与 MH_GROUP_MASK */
+static void mh_apply_group_local(uint8_t g)
+{
+    if (g >= MH_GROUP_TABLE_NUM) return;
+    mode_mh_param_set(MH_GROUP_CUR, g);
+    mode_mh_param_set(MH_GROUP_MASK, mh_group_table(g));
+    s_group_bags_done = 0U;
+    s_group_sent = 0U;
+}
+
+/* 过滤掉不在线节点，实现掉线隔离（CAN 未启动时不做过滤） */
+static uint16_t mh_online_filter(uint16_t mask)
+{
+    uint16_t on = can_node_online_map();
+    if (on == 0U) return mask;
+    return (uint16_t)(mask & on);
+}
+
+/* 整组循环切换：跳到下一个非空且含在线头的编组，并广播新组号 */
+static void mh_rotate_group(void)
+{
+    uint8_t cur = (uint8_t)(mh_p(MH_GROUP_CUR) & 0x07U);
+    uint16_t online = can_node_online_map();
+    if (online == 0U) online = 0xFFFFU;
+
+    for (uint8_t i = 1U; i <= MH_GROUP_TABLE_NUM; i++)
+    {
+        uint8_t g = (uint8_t)((cur + i) % MH_GROUP_TABLE_NUM);
+        uint16_t m = mh_group_table(g);
+        if (m != 0U && (m & online) != 0U)
+        {
+            mh_apply_group_local(g);
+            if (can_node_enabled())
+                can_node_send_cmd(0U, CAN_CMD_SET_GROUP, g);
+            return;
+        }
+    }
+    s_group_bags_done = 0U;
+    s_group_sent = 0U;
+}
+
 /* 空包运行/连机测试时屏蔽重量判据，按固定时长走完流程（方便无料联调） */
 static uint8_t mh_use_weight(void)
 {
@@ -180,6 +228,16 @@ static void storage_load(void)
     const mh_record_t *r = (const mh_record_t *)(uintptr_t)
         ((pick == 0) ? MH_FLASH_A : MH_FLASH_B);
     record_apply(r);
+    /* 旧记录（组表新增前）迁移：组表全空时把当前掩码归入当前组 */
+    uint16_t all_tbl = 0;
+    for (uint8_t i = 0U; i < MH_GROUP_TABLE_NUM; i++)
+        all_tbl |= mode_mh_param_get((uint16_t)(MH_GROUP_TABLE_BASE + i));
+    if (all_tbl == 0U)
+    {
+        uint8_t g = (uint8_t)(mode_mh_param_get(MH_GROUP_CUR) & 0x07U);
+        mode_mh_param_set((uint16_t)(MH_GROUP_TABLE_BASE + g),
+                          mode_mh_param_get(MH_GROUP_MASK));
+    }
     s_bank = pick;
     s_seq = r->seq;
 }
@@ -250,7 +308,8 @@ static void mh_close_doors(void)
     gate_set(GATE_COLLECT, 0);
 }
 
-static void mh_stop_local(void)
+/* 停止内部实现：allow_finish=1 且正在放料时，允许把当前门时序走完再回 IDLE */
+static void mh_stop_internal(uint8_t allow_finish)
 {
     uint32_t now = mh_now();
     s_run = 0U;
@@ -259,6 +318,8 @@ static void mh_stop_local(void)
     s_loop = 0U;
     s_gloop = 0U;
     s_seq_mode = 0U;
+    if (s_link_test) mode_mh_param_set(MH_LINK_TEST, 0U);
+    if (s_empty_run) mode_mh_param_set(MH_EMPTY_RUN, 0U);
     s_link_test = 0U;
     s_empty_run = 0U;
     s_bzc_retry = 0U;
@@ -266,9 +327,26 @@ static void mh_stop_local(void)
     s_done_due = 0U;
     s_done_end = 0U;
     pwm_enable(0);
+    if (allow_finish && s_state == MH_ST_DISCHARGE)
+    {
+        return; /* 保持放料状态，放完后因 s_run=0 回 IDLE */
+    }
     mh_close_doors();
     s_state = MH_ST_IDLE;
     s_t0 = now;
+}
+
+static void mh_stop_local(void)
+{
+    mh_stop_internal(0U);
+}
+
+/* 正常停止命令：受 MH_STOP_ALLOW_DISCH 控制是否允许放完当前包 */
+static void mh_stop_from_cmd(void)
+{
+    uint8_t allow = (s_state == MH_ST_DISCHARGE &&
+                     mh_p(MH_STOP_ALLOW_DISCH) != 0U) ? 1U : 0U;
+    mh_stop_internal(allow);
 }
 
 static void mh_alarm(void)
@@ -321,6 +399,20 @@ static void mh_feed_enter(mh_state_t st)
         s_group_sent = 0U;
         s_req_disch = 0U;
     }
+
+    /* 中/慢加降频：中心频率 - 减速频率调整，且不低于最慢震动速度 */
+    uint16_t freq = mh_p(MH_VIB_CENTER_FREQ);
+    if (st == MH_ST_FEED_MID || st == MH_ST_FEED_SLOW)
+    {
+        uint16_t adj = mh_p(MH_DECEL_FREQ_ADJ);
+        freq = (freq > adj) ? (uint16_t)(freq - adj) : 500U;
+        uint16_t minf = mh_p(MH_MIN_VIB_SPEED);
+        if (freq < minf) freq = minf;
+        if (freq < 500U) freq = 500U;
+    }
+    if (freq > 5000U) freq = 5000U;
+    pwm_set_freq(freq);
+
     pwm_set(PWM_MAIN, duty);
     pwm_set(PWM_SUB, g_params.pwm_sub);
     pwm_enable(1);
@@ -530,12 +622,19 @@ static void mh_process_ready(uint32_t now)
      * 4 整组循环 / 5 同时按序 / 6 单称通信（仅外部请求触发） */
     if (auto_req && mode == 6U && !s_link_test && !s_empty_run) auto_req = 0U;
 
-    /* 主机按放料方式广播（每周期一次，到料后重置） */
+    /* 编组放料：不在当前组的称头只到料等待，不参与本次放料（也不超时报警） */
+    uint16_t group_mask = mh_p(MH_GROUP_MASK);
+    uint16_t local_bit = (uint16_t)(1U << (can_node_local_id() - 1U));
+    uint8_t in_group = (group_mask & local_bit) ? 1U : 0U;
+    if (auto_req && (s_gloop || mode == 4U) && !in_group) auto_req = 0U;
+
+    /* 主机按放料方式广播（每周期一次，到料后重置；离线节点自动剔除） */
     if (can_node_is_master() && s_run && !s_group_sent)
     {
         if (s_gloop || mode == 4U)
         {
-            can_node_send_cmd(0U, CAN_CMD_DISCH_GROUP, mh_p(MH_GROUP_MASK));
+            uint16_t em = mh_online_filter(group_mask);
+            if (em != 0U) can_node_send_cmd(0U, CAN_CMD_DISCH_GROUP, em);
             s_group_sent = 1U;
         }
         else if ((s_loop || s_seq_mode) && (mode == 1U || mode == 5U))
@@ -566,6 +665,8 @@ static void mh_process_ready(uint32_t now)
 
     if ((now - s_t0) >= MH_REQ_TIMEOUT)
     {
+        /* 整组循环中非当前组成员保持待料，交由组切换后再放料 */
+        if ((s_gloop || mode == 4U) && !in_group) return;
         mh_alarm(); /* 到料后长时间无放料请求/无料 */
     }
 }
@@ -578,6 +679,7 @@ static void mh_process_discharge(uint32_t now)
     uint32_t ch   = mh_p(MH_CHANNEL_TIME);
     uint32_t coll = mh_p(MH_COLLECT_TIME);
     uint32_t bclose = mh_p(MH_BUCKET_CLOSE_DELAY);
+    uint32_t pclose = mh_p(MH_PRE_CLOSE_TIME);
     if (door < 50U) door = 50U;
 
     if (s_disch_step == 0U && el >= pre)
@@ -590,7 +692,7 @@ static void mh_process_discharge(uint32_t now)
         gate_set(GATE_BUCKET, 0);
         s_disch_step = 2U;
     }
-    if (s_disch_step == 2U && el >= (pre + door + ch + bclose + coll))
+    if (s_disch_step == 2U && el >= (pre + door + ch + bclose + pclose + coll))
     {
         gate_set(GATE_COLLECT, 0);
         uint32_t dly = mh_p(MH_SEND_DONE_DELAY);
@@ -598,7 +700,7 @@ static void mh_process_discharge(uint32_t now)
         if (dur == 0U) dur = MH_DONE_PULSE_MS;
         s_done_due = now + dly;
         s_done_end = s_done_due + dur;
-        if (s_manual)
+        if (s_manual || !s_run) /* 手动放料或“停止允许下料”放完后回待机 */
         {
             s_manual = 0U;
             s_state = MH_ST_IDLE;
@@ -613,7 +715,7 @@ static void mh_process_discharge(uint32_t now)
     }
 
     /* 兜底：时序参数异常时最长 30s 强制复位，避免门常开 */
-    if (el > (pre + door + ch + bclose + coll + 30000U))
+    if (el > (pre + door + ch + bclose + pclose + coll + 30000U))
     {
         mh_alarm();
     }
@@ -623,13 +725,15 @@ static void mh_process_settle(uint32_t now)
 {
     if ((now - s_t0) < (uint32_t)g_params.settle_ms) return;
 
-    /* 堵料检测：本包确实到料后，放料完残余重量仍大于阈值则报警 */
+    /* 堵料检测：本包确实到料后，残余重量持续超过阈值达 MH_JAM_TIME 才报警 */
     uint16_t jam = mh_p(MH_JAM_WEIGHT);
     if (mh_use_weight() && jam > 0U && s_result_weight > jam)
     {
         int32_t residual = (int32_t)s_weight - (int32_t)s_base;
         if (residual > (int32_t)jam)
         {
+            uint32_t jt = mh_p(MH_JAM_TIME);
+            if ((now - s_t0) < jt) return; /* 继续观察，等待更长时间确认 */
             mh_alarm();
             return;
         }
@@ -640,7 +744,7 @@ static void mh_process_settle(uint32_t now)
     if (s_gloop)
     {
         uint16_t bags = mh_p(MH_GROUP_BAGS);
-        if (bags > 0U && s_group_bags_done >= bags) s_group_bags_done = 0U;
+        if (bags > 0U && s_group_bags_done >= bags) mh_rotate_group();
     }
 
     if (s_run)
@@ -666,7 +770,7 @@ static void mh_can_process_cmds(uint32_t now)
             mh_start_local();
             break;
         case CAN_CMD_STOP:
-            mh_stop_local();
+            mh_stop_from_cmd();
             break;
         case CAN_CMD_DISCH_HEAD:
             if (c.arg == 0U || c.arg == can_node_local_id())
@@ -678,6 +782,12 @@ static void mh_can_process_cmds(uint32_t now)
         case CAN_CMD_DISCH_GROUP:
             if (c.arg & (uint16_t)(1U << (can_node_local_id() - 1U)))
                 mh_trigger_discharge(now);
+            break;
+        case CAN_CMD_SET_GROUP:
+            if (c.arg < MH_GROUP_TABLE_NUM)
+            {
+                mh_apply_group_local((uint8_t)c.arg);
+            }
             break;
         default:
             break;
@@ -806,8 +916,13 @@ void mode_multihead_start(void)
 
 void mode_multihead_stop(void)
 {
-    mh_stop_local();
+    mh_stop_from_cmd(); /* 受 MH_STOP_ALLOW_DISCH 控制，可在放料中允许放完当前包 */
     if (can_node_is_master()) can_node_send_cmd(0U, CAN_CMD_STOP, 0U);
+}
+
+void mode_multihead_force_stop(void)
+{
+    mh_stop_local();
 }
 
 void mode_multihead_reset(void)
@@ -848,8 +963,9 @@ void mode_multihead_discharge_single(uint16_t head)
     {
         mh_trigger_discharge(mh_now());
     }
-    else if (can_node_is_master() && can_node_enabled())
+    else if (can_node_is_master() && can_node_enabled() && can_node_is_online((uint8_t)head))
     {
+        /* 远端节点离线时不发送放料命令，实现掉线隔离 */
         can_node_send_cmd((uint8_t)head, CAN_CMD_DISCH_HEAD, head);
     }
 }
@@ -865,8 +981,9 @@ void mode_multihead_discharge_group(uint16_t mask)
 {
     if (mask & (uint16_t)(1U << (can_node_local_id() - 1U)))
         mh_trigger_discharge(mh_now());
-    if (can_node_is_master() && can_node_enabled())
-        can_node_send_cmd(0U, CAN_CMD_DISCH_GROUP, mask);
+    uint16_t em = mh_online_filter(mask);
+    if (can_node_is_master() && can_node_enabled() && em != 0U)
+        can_node_send_cmd(0U, CAN_CMD_DISCH_GROUP, em);
 }
 
 void mode_multihead_toggle(uint16_t cmd)
@@ -887,9 +1004,11 @@ void mode_multihead_toggle(uint16_t cmd)
         break;
     case MB_CMD_LINKTEST_TOGGLE:
         s_link_test = !s_link_test;
+        mode_mh_param_set(MH_LINK_TEST, s_link_test);
         break;
     case MB_CMD_EMPTYRUN_TOGGLE:
         s_empty_run = !s_empty_run;
+        mode_mh_param_set(MH_EMPTY_RUN, s_empty_run);
         break;
     default:
         break;
@@ -949,6 +1068,48 @@ uint8_t mode_multihead_read_mh(uint16_t off, uint16_t *val)
     default:
         return 0U;
     }
+}
+
+void mode_multihead_param_written(uint16_t off, uint16_t val)
+{
+    if (off >= MH_GROUP_TABLE_BASE && off < (MH_GROUP_TABLE_BASE + MH_GROUP_TABLE_NUM))
+    {
+        uint8_t idx = (uint8_t)(off - MH_GROUP_TABLE_BASE);
+        if (idx == (uint8_t)(mh_p(MH_GROUP_CUR) & 0x07U))
+            mode_mh_param_set(MH_GROUP_MASK, val);
+    }
+    else if (off == MH_GROUP_CUR)
+    {
+        uint8_t g = (uint8_t)(val & 0x07U);
+        mode_mh_param_set(MH_GROUP_CUR, g);
+        mode_mh_param_set(MH_GROUP_MASK, mh_group_table(g));
+        s_group_bags_done = 0U;
+        s_group_sent = 0U;
+    }
+    else if (off == MH_GROUP_MASK)
+    {
+        uint8_t g = (uint8_t)(mh_p(MH_GROUP_CUR) & 0x07U);
+        mode_mh_param_set((uint16_t)(MH_GROUP_TABLE_BASE + g), val);
+        s_group_bags_done = 0U;
+        s_group_sent = 0U;
+    }
+    else if (off == MH_LINK_TEST)
+    {
+        s_link_test = val ? 1U : 0U;
+    }
+    else if (off == MH_EMPTY_RUN)
+    {
+        s_empty_run = val ? 1U : 0U;
+    }
+}
+
+uint16_t mode_multihead_select_group(uint8_t group)
+{
+    if (group >= MH_GROUP_TABLE_NUM) return 0U;
+    uint16_t mask = mh_group_table(group);
+    mh_apply_group_local(group);
+    if (can_node_enabled()) can_node_send_cmd(0U, CAN_CMD_SET_GROUP, group);
+    return mask;
 }
 
 uint8_t mode_multihead_can_online(void)

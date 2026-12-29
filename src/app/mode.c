@@ -56,7 +56,7 @@ static uint16_t s_addr_cfg;   /* 0=跟随拨码，1~247=强制站号 */
 
 static uint8_t running(void)
 {
-    return (head_status() & (ST_RUN | ST_PWM)) ? 1U : 0U;
+    return (head_status() & (ST_RUN | ST_PWM | ST_DOOR)) ? 1U : 0U;
 }
 
 static uint8_t cal_busy(void)
@@ -90,6 +90,7 @@ static void mode_defaults(void)
     s_mh[MH_SUB_STOP_DELAY]   = 200;
     s_mh[MH_SUB_VIB_TIME]     = 200;
     s_mh[MH_GROUP_MASK]       = 0x0001;
+    s_mh[MH_GROUP_TABLE_BASE] = 0x0001; /* 组0默认包含1号头，其余组为空 */
     s_mh[MH_GROUP_BAGS]       = 1;
     s_mh[MH_JAM_WEIGHT]       = 5;
     s_mh[MH_JAM_TIME]         = 1000;
@@ -147,6 +148,9 @@ static void recipe_defaults(void)
 /* ── 范围校验（写前） ───────────────────────────────────────── */
 static uint8_t mh_param_check(uint16_t off, uint16_t v)
 {
+    /* 8 组称头成员表：16 位任意掩码 */
+    if (off >= MH_GROUP_TABLE_BASE && off < (MH_GROUP_TABLE_BASE + MH_GROUP_TABLE_NUM))
+        return 0U;
     switch (off)
     {
     case MH_SUBMODE:        return chk(v, 0, 2);
@@ -163,7 +167,7 @@ static uint8_t mh_param_check(uint16_t off, uint16_t v)
     case MH_SUB_VIB_TIME:   return chk(v, 0, 60000);
     case MH_DISCH_MODE:     return chk(v, 0, 6);
     case MH_GROUP_CUR:      return chk(v, 0, 7);
-    case MH_GROUP_MASK:     return chk(v, 0, 0xFF);
+    case MH_GROUP_MASK:     return chk(v, 0, 0xFFFF);
     case MH_GROUP_BAGS:     return chk(v, 0, 9999);
     case MH_JAM_WEIGHT:     return chk(v, 0, 5000);
     case MH_JAM_TIME:
@@ -276,7 +280,7 @@ static uint8_t recipe_check(uint8_t is_sc, uint16_t off, uint16_t v)
     case 22: return chk(v, 0, 6);
     case 23: return chk(v, 0, 5000);
     case 24: return chk(v, 0, 60000);
-    case 25: return chk(v, 0, 0xFF);
+    case 25: return chk(v, 0, 0xFFFF);
     case 26: return chk(v, 0, 9999);
     default: return 0;
     }
@@ -507,6 +511,9 @@ static void copy_recipe_to_params(uint16_t recipe)
         s_mh[MH_EMPTY_TIME] = r[24];
         s_mh[MH_GROUP_MASK] = r[25];
         s_mh[MH_GROUP_BAGS] = r[26];
+        /* 配方中的编组掩码同步到当前编组表项，保持组表与运行掩码一致 */
+        uint16_t cur = s_mh[MH_GROUP_CUR];
+        if (cur < MH_GROUP_TABLE_NUM) s_mh[MH_GROUP_TABLE_BASE + cur] = r[25];
     }
     params_clamp();
     pwm_set(PWM_MAIN, g_params.pwm_main);   /* 运行副本切换后同步执行器输出 */
@@ -631,7 +638,7 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
         return 0;
 
     case MB_CMD_ESTOP:
-        head_stop();
+        head_force_stop();
         safety_off_all();
         s_estop = 1U;
         *res = MB_RES_OK;
@@ -700,7 +707,7 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
         if (cal_busy()) { *res = MB_RES_BUSY; return 0x06; }
         if (type == s_target_type) { *res = MB_RES_OK; return 0; }
         /* 先停止当前状态机并安全关断所有输出，再切换并持久化，失败回滚原模式 */
-        head_stop();
+        head_force_stop();
         safety_off_all();
         params_set_device_type((uint8_t)s_target_type);
         if (params_save() != 0)
@@ -768,9 +775,22 @@ static uint8_t cmd_exec(uint16_t addr, uint16_t *res)
         *res = MB_RES_OK;
         return 0;
     case MB_CMD_GROUP_DISCH:
-        mode_multihead_discharge_group(mode_mh_param_get(MH_GROUP_MASK));
+    {
+        uint16_t g = s_target_group;
+        uint16_t mask = (g < MH_GROUP_TABLE_NUM)
+                      ? s_mh[MH_GROUP_TABLE_BASE + g] : 0U;
+        if (mask != 0U)
+        {
+            mode_multihead_select_group((uint8_t)g); /* 先切换到目标组再放料 */
+        }
+        else
+        {
+            mask = mode_mh_param_get(MH_GROUP_MASK);
+        }
+        mode_multihead_discharge_group(mask);
         *res = MB_RES_OK;
         return 0;
+    }
     case MB_CMD_LOOP_TOGGLE:
     case MB_CMD_GLOOP_TOGGLE:
     case MB_CMD_SEQ_TOGGLE:
@@ -933,7 +953,9 @@ static uint8_t ext_write(uint16_t addr, uint16_t val)
     }
     if (addr >= MB_REG_MH_BASE && addr < (MB_REG_MH_BASE + MB_REG_MH_COUNT))
     {
-        s_mh[addr - MB_REG_MH_BASE] = val;
+        uint16_t off = (uint16_t)(addr - MB_REG_MH_BASE);
+        s_mh[off] = val;
+        mode_multihead_param_written(off, val); /* 组号/组掩码/测试标志联动 */
         mode_multihead_sync_outputs(); /* 频率/占空比立即跟随新参数（运行中已被拒绝写） */
         return 0;
     }
@@ -969,7 +991,7 @@ static uint16_t comm_timeout_cb(void)
 static void on_link_lost(void)
 {
     if (params_comm_policy() == 0U) return; /* 0=保持，仅链路标志变 0 */
-    head_stop();
+    head_force_stop();
     safety_off_all();
     s_link_fault = 1U;
 }
