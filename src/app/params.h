@@ -35,14 +35,14 @@ typedef struct
 
 #define PARAM_REG_NUM 13 /* 4x 参数区寄存器个数（地址 0~12）*/
 
-extern params_t g_params;       /* 运行副本，Modbus 直接读写该结构 */
-extern uint8_t  g_params_dirty; /* 1 = 已修改但未保存到 Flash */
+extern params_t g_params;      /* 运行副本，Modbus 直接读写该结构 */
+extern uint8_t g_params_dirty; /* 1 = 已修改但未保存到 Flash */
 
-void    params_init(void);            /* 总入口：加载 + 注册 Modbus 钩子 */
-void    params_load(void);            /* 上电加载；校验失败则取默认值 */
-uint8_t params_save(void);            /* 0 = 保存成功，1 = 失败 */
-void    params_restore_default(void); /* 恢复出厂默认（仅 RAM，需再保存） */
-void    params_clamp(void);           /* 按量程钳制越界值 */
+void params_init(void);            /* 总入口：加载 + 注册 Modbus 钩子 */
+void params_load(void);            /* 上电加载；校验失败则取默认值 */
+uint8_t params_save(void);         /* 0 = 保存成功，1 = 失败 */
+void params_restore_default(void); /* 恢复出厂默认（仅 RAM，需再保存） */
+void params_clamp(void);           /* 按量程钳制越界值 */
 
 /* 称重校准值：与工艺参数同记录保存 */
 const weigh_cal_t *params_cal_get(void);
@@ -50,14 +50,14 @@ void params_cal_update(const weigh_cal_t *cal); /* 立即写 Flash */
 
 /* 扩展持久化字段访问器（后续阶段 Modbus/模式管理使用） */
 uint16_t params_device_type(void);
-void     params_set_device_type(uint16_t type);      /* 0=多头 1=螺旋 */
+void params_set_device_type(uint16_t type); /* 0=多头 1=螺旋 */
 uint16_t params_current_recipe(void);
-void     params_set_current_recipe(uint16_t idx);
+void params_set_current_recipe(uint16_t idx);
 uint16_t params_serial_cfg(void);
-void     params_set_serial_cfg(uint16_t cfg);
+void params_set_serial_cfg(uint16_t cfg);
 uint16_t params_comm_policy(void);
-void     params_set_comm_policy(uint16_t policy);
+void params_set_comm_policy(uint16_t policy);
 uint16_t params_comm_timeout_ms(void);
-void     params_set_comm_timeout_ms(uint16_t ms);
+void params_set_comm_timeout_ms(uint16_t ms);
 
 #endif /* __PARAMS_H */

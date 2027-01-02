@@ -17,14 +17,14 @@
 #define MODBUS_SLAVE_ADDR 1U
 
 /* 状态字位定义（寄存器 4x16，app 层通过 modbus_set_status() 补充业务位）*/
-#define ST_RUN      (1u << 0) /* 运行中 */
-#define ST_READY    (1u << 1) /* 就绪（无报警且未运行）*/
-#define ST_ALARM    (1u << 2) /* 有报警 */
+#define ST_RUN (1u << 0)      /* 运行中 */
+#define ST_READY (1u << 1)    /* 就绪（无报警且未运行）*/
+#define ST_ALARM (1u << 2)    /* 有报警 */
 #define ST_WEIGH_OK (1u << 3) /* 称重到位，等待放料请求 */
-#define ST_DIRTY    (1u << 4) /* 参数已修改未保存 */
-#define ST_PWM      (1u << 5) /* 振动输出中 */
-#define ST_STEP     (1u << 6) /* 步进运行中 */
-#define ST_DOOR     (1u << 7) /* 放料中（门打开）*/
+#define ST_DIRTY (1u << 4)    /* 参数已修改未保存 */
+#define ST_PWM (1u << 5)      /* 振动输出中 */
+#define ST_STEP (1u << 6)     /* 步进运行中 */
+#define ST_DOOR (1u << 7)     /* 放料中（门打开）*/
 
 /**
  * @brief 参数区与动作回调钩子（app 层注册）
@@ -34,22 +34,22 @@
  */
 typedef struct
 {
-    uint8_t  (*is_dirty)(void);                 /**< 参数未保存 → 状态字 bit4 */
-    uint8_t  (*do_save)(void);                  /**< 保存参数，返回 0=成功；命令线圈 7 */
-    void     (*do_restore_default)(void);       /**< 恢复默认；命令线圈 8 */
-    uint16_t (*param_read)(uint16_t addr);       /**< 读参数寄存器 0~12 */
-    uint8_t  (*param_write)(uint16_t addr, uint16_t val); /**< 写参数寄存器，返回 0=OK */
-    uint8_t  (*param_check)(uint16_t addr, uint16_t val); /**< 写前范围校验，返回 0=合法 */
+    uint8_t (*is_dirty)(void);                           /**< 参数未保存 → 状态字 bit4 */
+    uint8_t (*do_save)(void);                            /**< 保存参数，返回 0=成功；命令线圈 7 */
+    void (*do_restore_default)(void);                    /**< 恢复默认；命令线圈 8 */
+    uint16_t (*param_read)(uint16_t addr);               /**< 读参数寄存器 0~12 */
+    uint8_t (*param_write)(uint16_t addr, uint16_t val); /**< 写参数寄存器，返回 0=OK */
+    uint8_t (*param_check)(uint16_t addr, uint16_t val); /**< 写前范围校验，返回 0=合法 */
 } mb_params_hooks_t;
 
 /* 命令动作钩子（app/head 层注册）*/
 typedef struct
 {
-    void (*on_start)(void);     /**< 命令线圈 3：启动分装 */
-    void (*on_stop)(void);      /**< 命令线圈 4：停止分装 */
-    void (*on_reset)(void);     /**< 命令线圈 5：复位报警 */
-    void (*on_discharge)(void); /**< 命令线圈 9：手动放料一次 */
-    void (*on_tare)(void);      /**< 命令线圈 10：去皮（当前重量作零点）*/
+    void (*on_start)(void);                 /**< 命令线圈 3：启动分装 */
+    void (*on_stop)(void);                  /**< 命令线圈 4：停止分装 */
+    void (*on_reset)(void);                 /**< 命令线圈 5：复位报警 */
+    void (*on_discharge)(void);             /**< 命令线圈 9：手动放料一次 */
+    void (*on_tare)(void);                  /**< 命令线圈 10：去皮（当前重量作零点）*/
     void (*on_calibrate)(uint16_t ref_g01); /**< 命令线圈 11：按 4x13 砝码重量标定 */
 } mb_actions_t;
 
@@ -94,12 +94,12 @@ void modbus_adc_set(uint16_t gate_main, uint16_t gate_sub,
  */
 typedef struct
 {
-    uint8_t  (*read)(uint16_t addr, uint16_t *val);
-    uint8_t  (*check)(uint16_t addr, uint16_t val);
-    uint8_t  (*write)(uint16_t addr, uint16_t val);
+    uint8_t (*read)(uint16_t addr, uint16_t *val);
+    uint8_t (*check)(uint16_t addr, uint16_t val);
+    uint8_t (*write)(uint16_t addr, uint16_t val);
     uint16_t (*comm_timeout_ms)(void);
-    void     (*on_link_lost)(void);
-    void     (*on_link_restored)(void);
+    void (*on_link_lost)(void);
+    void (*on_link_restored)(void);
 } mb_ext_hooks_t;
 
 void modbus_register_ext(const mb_ext_hooks_t *h);
@@ -109,9 +109,9 @@ uint16_t modbus_legacy_status(void); /* 旧状态字（0x0010）当前值 */
 uint16_t modbus_alarm_get(void);     /* 报警码（0x0013） */
 uint16_t modbus_cal_ref_get(void);   /* 标定砝码重量（0x000D） */
 uint32_t modbus_count32_get(void);   /* 32 位累计包数 */
-void     modbus_count_clear(void);   /* 清累计包数（16/32 位同时清） */
+void modbus_count_clear(void);       /* 清累计包数（16/32 位同时清） */
 uint32_t modbus_crc_error_count(void);
 uint32_t modbus_frame_error_count(void);
-uint8_t  modbus_link_ok(void);       /* 1=通信正常（超时前收到过有效帧） */
+uint8_t modbus_link_ok(void); /* 1=通信正常（超时前收到过有效帧） */
 
 #endif /* __MODBUS_H */

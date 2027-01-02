@@ -13,10 +13,9 @@
 #include <stdint.h>
 
 /* 通道标识 —— 与 CubeMX 的 TIM_CHANNEL_1/2 一一对应 */
-typedef enum
-{
+typedef enum {
     PWM_MAIN = 0, /* PB6 / TIM4_CH1 —— 主振 */
-    PWM_SUB  = 1, /* PB7 / TIM4_CH2 —— 副振 */
+    PWM_SUB = 1,  /* PB7 / TIM4_CH2 —— 副振 */
 } pwm_ch_t;
 
 /* 初始化两个通道并保持输出关闭（必须在 MX_TIM4_Init() 之后调用） */

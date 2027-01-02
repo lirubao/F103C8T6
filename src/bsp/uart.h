@@ -15,10 +15,10 @@
 #include "main.h"
 
 /* 串口配置编码（后续写入参数区 0x002D 时按此枚举转换） */
-#define UART_CFG_9600_8N1   0U /* 9600 8N1（提示词默认） */
+#define UART_CFG_9600_8N1 0U   /* 9600 8N1（提示词默认） */
 #define UART_CFG_115200_8N1 1U /* 115200 8N1（现场 HMI 当前使用） */
 #define UART_CFG_115200_8E1 2U /* 115200 8E1（偶校验，9 位字长） */
-#define UART_CFG_DEFAULT    UART_CFG_115200_8N1
+#define UART_CFG_DEFAULT UART_CFG_115200_8N1
 
 void uart_write(const uint8_t *data, uint16_t len); /* 阻塞发送 */
 void uart_puts(const char *str);

@@ -11,28 +11,26 @@
 
 #include <stdint.h>
 
-typedef enum
-{
-    GATE_BUCKET  = 0, /* 称斗门：振门 PA8/PA9 */
+typedef enum {
+    GATE_BUCKET = 0,  /* 称斗门：振门 PA8/PA9 */
     GATE_COLLECT = 1, /* 集料/下料通道门：抖门 PA10/PA11 */
 } gate_id_t;
 
-typedef enum
-{
-    SCREW_OUT_CLAMP   = 0, /* 夹袋：PA8（提案） */
+typedef enum {
+    SCREW_OUT_CLAMP = 0,   /* 夹袋：PA8（提案） */
     SCREW_OUT_RELEASE = 1, /* 松袋：PA9（提案） */
-    SCREW_OUT_UNLOAD  = 2, /* 卸料：PA10（提案） */
-    SCREW_OUT_FEED    = 3, /* 供料：PA11（提案） */
-    SCREW_OUT_NUM     = 4
+    SCREW_OUT_UNLOAD = 2,  /* 卸料：PA10（提案） */
+    SCREW_OUT_FEED = 3,    /* 供料：PA11（提案） */
+    SCREW_OUT_NUM = 4
 } screw_out_t;
 
-void gate_init(void);                              /* 全部输出置安全态（关） */
-void gate_set(gate_id_t id, uint8_t open);         /* 多头门：1=动作，0=关 */
-void gate_all_off(void);                           /* PA8~PA11 全部置安全电平 */
+void gate_init(void);                      /* 全部输出置安全态（关） */
+void gate_set(gate_id_t id, uint8_t open); /* 多头门：1=动作，0=关 */
+void gate_all_off(void);                   /* PA8~PA11 全部置安全电平 */
 
-void screw_out_set(screw_out_t out, uint8_t on);   /* 螺旋执行器输出 */
-void screw_out_all_off(void);                      /* 螺旋输出全部关闭 */
+void screw_out_set(screw_out_t out, uint8_t on); /* 螺旋执行器输出 */
+void screw_out_all_off(void);                    /* 螺旋输出全部关闭 */
 
-uint8_t gate_is_all_off(void);                     /* 1=PA8~PA11 均处于关闭电平 */
+uint8_t gate_is_all_off(void); /* 1=PA8~PA11 均处于关闭电平 */
 
 #endif /* __GATE_H */

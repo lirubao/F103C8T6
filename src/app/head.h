@@ -10,12 +10,12 @@
 
 #include <stdint.h>
 
-void head_init(void);      /* 门/步进初始化 + 注册状态 + 创建任务 */
-void head_start(void);     /* 启动自动分装（命令线圈 3）*/
+void head_init(void);  /* 门/步进初始化 + 注册状态 + 创建任务 */
+void head_start(void); /* 启动自动分装（命令线圈 3）*/
 void head_stop(void);
-void head_force_stop(void);      /* 停止并关闭输出（命令线圈 4）*/
-void head_reset(void);     /* 清报警并停止（命令线圈 5）*/
-void head_discharge(void); /* 手动放料一次（命令线圈 9）*/
-uint16_t head_status(void);/* 业务状态位，供 Modbus 状态字合并 */
+void head_force_stop(void); /* 停止并关闭输出（命令线圈 4）*/
+void head_reset(void);      /* 清报警并停止（命令线圈 5）*/
+void head_discharge(void);  /* 手动放料一次（命令线圈 9）*/
+uint16_t head_status(void); /* 业务状态位，供 Modbus 状态字合并 */
 
 #endif /* __HEAD_H */

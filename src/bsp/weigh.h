@@ -20,41 +20,40 @@
 /* 校准参数（掉电保存在 Flash，由 app/params 负责存取）*/
 typedef struct
 {
-    uint32_t magic;    /* WEIGH_CAL_MAGIC 表示已标定 */
-    int32_t  zero;     /* 空秤原始码（去皮值）*/
-    int32_t  scale_q8; /* 每 1.0 g 对应的原始码，Q8 定点（×256）*/
+    uint32_t magic;   /* WEIGH_CAL_MAGIC 表示已标定 */
+    int32_t zero;     /* 空秤原始码（去皮值）*/
+    int32_t scale_q8; /* 每 1.0 g 对应的原始码，Q8 定点（×256）*/
 } weigh_cal_t;
 
 #define WEIGH_CAL_MAGIC 0x43414C32U /* "CAL2"：与旧 24 位解析不兼容，换了 magic */
 
 /* 校准状态（对应 Modbus 0x002C 与 HMI 提示） */
-typedef enum
-{
-    WEIGH_CAL_IDLE = 0,     /* 空闲 */
-    WEIGH_CAL_WAIT_ZERO,    /* 零点校准：等待读数稳定 */
-    WEIGH_CAL_SAMPLE_ZERO,  /* 零点校准：采样中 */
-    WEIGH_CAL_WAIT_SPAN,    /* 砝码校准：等待读数稳定 */
-    WEIGH_CAL_SAMPLE_SPAN,  /* 砝码校准：采样中 */
-    WEIGH_CAL_OK,           /* 校准成功 */
-    WEIGH_CAL_FAIL          /* 超时/条件不满足/比例非法 */
+typedef enum {
+    WEIGH_CAL_IDLE = 0,    /* 空闲 */
+    WEIGH_CAL_WAIT_ZERO,   /* 零点校准：等待读数稳定 */
+    WEIGH_CAL_SAMPLE_ZERO, /* 零点校准：采样中 */
+    WEIGH_CAL_WAIT_SPAN,   /* 砝码校准：等待读数稳定 */
+    WEIGH_CAL_SAMPLE_SPAN, /* 砝码校准：采样中 */
+    WEIGH_CAL_OK,          /* 校准成功 */
+    WEIGH_CAL_FAIL         /* 超时/条件不满足/比例非法 */
 } weigh_cal_state_t;
 
 /* 称重标志位（对应 Modbus 0x0026） */
-#define WF_STABLE      (1u << 0) /* 读数稳定（慢滤波连续判稳） */
-#define WF_ZERO_VALID  (1u << 1) /* 零点有效 */
-#define WF_SETTLED     (1u << 2) /* 定值到达（业务层置位） */
-#define WF_CALIBRATED  (1u << 3) /* 已完成砝码标定 */
-#define WF_TRACKING    (1u << 4) /* 零点跟踪进行中 */
-#define WF_EMPTY       (1u << 5) /* 空秤判定 */
-#define WF_FRAME_OK    (1u << 6) /* 最近有有效转换帧 */
-#define WF_CAL_BUSY    (1u << 7) /* 校准进行中 */
+#define WF_STABLE (1u << 0)     /* 读数稳定（慢滤波连续判稳） */
+#define WF_ZERO_VALID (1u << 1) /* 零点有效 */
+#define WF_SETTLED (1u << 2)    /* 定值到达（业务层置位） */
+#define WF_CALIBRATED (1u << 3) /* 已完成砝码标定 */
+#define WF_TRACKING (1u << 4)   /* 零点跟踪进行中 */
+#define WF_EMPTY (1u << 5)      /* 空秤判定 */
+#define WF_FRAME_OK (1u << 6)   /* 最近有有效转换帧 */
+#define WF_CAL_BUSY (1u << 7)   /* 校准进行中 */
 
 /* 上电自检错误位（weigh_self_test 返回值） */
-#define WEIGH_ST_SPI_ERR   (1u << 0) /* SPI 收发有失败 */
-#define WEIGH_ST_GAIN      (1u << 1) /* GAIN_CH0 回读不符 */
-#define WEIGH_ST_TARG      (1u << 2) /* D_TARG 写读通路不符 */
-#define WEIGH_ST_NO_FRAME  (1u << 3) /* 连续无有效转换帧超时 */
-#define WEIGH_ST_SAT       (1u << 4) /* 采样出现饱和/异常帧 */
+#define WEIGH_ST_SPI_ERR (1u << 0)  /* SPI 收发有失败 */
+#define WEIGH_ST_GAIN (1u << 1)     /* GAIN_CH0 回读不符 */
+#define WEIGH_ST_TARG (1u << 2)     /* D_TARG 写读通路不符 */
+#define WEIGH_ST_NO_FRAME (1u << 3) /* 连续无有效转换帧超时 */
+#define WEIGH_ST_SAT (1u << 4)      /* 采样出现饱和/异常帧 */
 
 /* 初始化：上电复位芯片 + 配置增益/码率 + 启动连续转换；cal 可为 NULL */
 void weigh_init(const weigh_cal_t *cal);
@@ -79,19 +78,19 @@ uint8_t weigh_ready(void);
 
 /* 当前标志位（WF_* 组合）与校准状态 */
 uint16_t weigh_flags(void);
-uint8_t  weigh_cal_state(void);
+uint8_t weigh_cal_state(void);
 
 /* 上电自检结果位（WEIGH_ST_* 组合），0=通过 */
-uint8_t  weigh_self_test(void);
+uint8_t weigh_self_test(void);
 
 /* 重量补偿，单位 0.01 g（由 app 参数同步；0.1g 输出会四舍五入） */
-void     weigh_set_compensation(int16_t comp_centi);
+void weigh_set_compensation(int16_t comp_centi);
 
 /* 业务层“定值到达”标志置位（供 Modbus 0x0026 bit2） */
-void     weigh_settled_set(uint8_t on);
+void weigh_settled_set(uint8_t on);
 
 /* 称重 CS# 置空闲高电平（安全关断用） */
-void     weigh_cs_idle(void);
+void weigh_cs_idle(void);
 
 /* 空载自动跟踪零点开关：仅空载待机时置 1，加料/放料期间置 0（避免把物料重量吃掉）*/
 void weigh_zero_track_set(uint8_t enable);

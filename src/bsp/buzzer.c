@@ -7,8 +7,7 @@
  */
 #include "buzzer.h"
 
-void buzzer_set(uint8_t on)
-{
+void buzzer_set(uint8_t on) {
 #if BOARD_BUZZER_ACTIVE_HIGH
     /* on=1 拉高 PA1 → Q11 导通 → 蜂鸣器响；on=0 拉低 → 静音 */
     HAL_GPIO_WritePin(BOARD_BUZZER_PORT, BOARD_BUZZER_PIN,
@@ -21,8 +20,7 @@ void buzzer_set(uint8_t on)
 }
 
 /* 上电自检：PA1 低 2s（静音）→ 高 0.5s（应响）→ 低（静音）；需在调度器启动前调用 */
-void buzzer_startup_test(void)
-{
+void buzzer_startup_test(void) {
     buzzer_set(0);
     HAL_Delay(2000);
     buzzer_set(1);

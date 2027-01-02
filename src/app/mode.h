@@ -10,22 +10,22 @@
 
 #include <stdint.h>
 
-void mode_init(void);          /* 初始化模式数据与扩展寄存器钩子（params_init 后调用） */
+void mode_init(void);            /* 初始化模式数据与扩展寄存器钩子（params_init 后调用） */
 uint16_t mode_device_type(void); /* 当前生效的 device_type：0=多头 1=螺旋 */
 
 /* 多头参数/节点/配方运行副本访问器（供 mode_multihead/can_node 写入与持久化） */
 uint16_t mode_mh_param_get(uint16_t off);
-void     mode_mh_param_set(uint16_t off, uint16_t val);
+void mode_mh_param_set(uint16_t off, uint16_t val);
 uint16_t mode_node_reg_get(uint16_t idx);
-void     mode_node_reg_set(uint16_t idx, uint16_t val);
+void mode_node_reg_set(uint16_t idx, uint16_t val);
 uint16_t mode_mh_recipe_get(uint16_t idx);
-void     mode_mh_recipe_set(uint16_t idx, uint16_t val);
+void mode_mh_recipe_set(uint16_t idx, uint16_t val);
 
 /* 螺旋参数/20 组配方运行副本访问器（供 mode_screw 读写与持久化） */
 uint16_t mode_sc_param_get(uint16_t off);
-void     mode_sc_param_set(uint16_t off, uint16_t val);
+void mode_sc_param_set(uint16_t off, uint16_t val);
 uint16_t mode_sc_recipe_get(uint16_t idx);
-void     mode_sc_recipe_set(uint16_t idx, uint16_t val);
+void mode_sc_recipe_set(uint16_t idx, uint16_t val);
 
 uint16_t mode_target_head(void);
 uint16_t mode_target_group(void);

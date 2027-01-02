@@ -19,13 +19,12 @@
  * 本模块自行完成 GPIO、ADC 时钟与校准。若日后用 CubeMX 重新生成工程，
  * 需在 .ioc 中补上 ADC1，否则 HAL_ADC_MODULE_ENABLED 会被改回注释。
  */
-typedef enum
-{
+typedef enum {
     ADC_FB_GATE_MAIN = 0, /* 振门 */
-    ADC_FB_GATE_SUB  = 1, /* 抖门 */
-    ADC_FB_VIB_SUB   = 2, /* 副振 */
-    ADC_FB_VIB_MAIN  = 3, /* 主振 */
-    ADC_FB_NUM       = 4
+    ADC_FB_GATE_SUB = 1,  /* 抖门 */
+    ADC_FB_VIB_SUB = 2,   /* 副振 */
+    ADC_FB_VIB_MAIN = 3,  /* 主振 */
+    ADC_FB_NUM = 4
 } adc_fb_ch_t;
 
 /** 初始化 ADC1：12MHz（PCLK2/6）、右对齐、软件触发、71.5 周期采样、自校准 */

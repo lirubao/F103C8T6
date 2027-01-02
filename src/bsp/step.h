@@ -14,8 +14,7 @@
 
 #include <stdint.h>
 
-typedef enum
-{
+typedef enum {
     STEP_CH1 = 0, /* J12 */
     STEP_CH2 = 1, /* J11 */
 } step_ch_t;

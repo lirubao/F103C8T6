@@ -9,7 +9,7 @@
  * 调试期默认关闭（WDG_ENABLE = 0），因为 IWDG 一旦启动无法停止，
  * 打断点或烧录时会导致反复复位。量产或长时间无人值守时置 1。
  */
-#define WDG_ENABLE   0
+#define WDG_ENABLE 0
 #define WDG_TIMEOUT_MS 2000
 
 void wdg_init(void);
